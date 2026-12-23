@@ -1,0 +1,52 @@
+[package]
+name = "kiru"
+version = "0.1.0"
+edition = "2021"
+description = "Tiny always-on screen clipper: ffmpeg does the work, this keeps it tidy and agent-friendly"
+
+[lib]
+name = "kiru"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kiru-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "Kiru"
+path = "src/bin/kiru.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+wasapi = "0.28.0"
+# same version wasapi already uses; only the clip viewer needs these extra features
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

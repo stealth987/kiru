@@ -1,0 +1,12 @@
+# fetched by setup.cmd and setup-ai.cmd
+*.exe
+*.part
+*.zip
+ffmpeg-LICENSE.txt
+ffmpeg-unpacked/
+.venv/
+ai/llama.cpp/
+ai/models/
+# built
+target/
+__pycache__/

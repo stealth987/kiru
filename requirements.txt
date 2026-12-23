@@ -1,0 +1,3 @@
+# made with numpy 2.5.5 and PySide6-Essentials 6.12.0
+numpy>=2.1,<3
+PySide6-Essentials>=6.8,<7

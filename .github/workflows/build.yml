@@ -1,0 +1,44 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write # to make the release
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-gnu # needs no Visual C++ runtime on the PC that runs it
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-pc-windows-gnu
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: pip install -r requirements.txt
+      - run: python clip_time.py --selftest
+      - run: python kiru_app.py --selftest
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" target/x86_64-pc-windows-gnu/release/{Kiru,kiru-cli}.exe --title "Kiru $GITHUB_REF_NAME" --notes "Download the source and run setup.cmd, which fetches these two files and ffmpeg. See the README."
+
+  # what somebody new does: a fresh copy, setup.cmd, then use it (GitHub's machines have no graphics card, so no recording)
+  fresh-install:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - run: .\setup.cmd
+        shell: cmd
+      - run: python tests\fresh_install.py
