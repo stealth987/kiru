@@ -2,7 +2,8 @@
 use std::{
     ffi::c_void,
     mem,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    process::{Child, Command},
     ptr,
     thread::sleep,
     time::{Duration, Instant},
@@ -16,7 +17,7 @@ use windows_sys::Win32::{
         SystemInformation::GetLocalTime,
         Threading::{
             CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, CREATE_BREAKAWAY_FROM_JOB,
         },
     },
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW}},
@@ -144,6 +145,12 @@ pub fn hide_stdio_from_children() {
     }
 }
 
+/// Start a program that stays open when Kiru quits, outside the job below.
+pub fn spawn_free(c: &mut Command, flags: u32) -> std::io::Result<Child> {
+    // Windows refuses to leave the job of a program that started us, if that one doesn't allow it
+    c.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).spawn().or_else(|_| c.creation_flags(flags).spawn())
+}
+
 /// Put this process in a job that kills every child (the ffmpegs) when it dies,
 /// however it dies. Without this `stop` would leave recorders running.
 pub fn kill_children_on_exit() {
@@ -153,7 +160,7 @@ pub fn kill_children_on_exit() {
             return;
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,

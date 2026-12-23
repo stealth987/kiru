@@ -6,7 +6,7 @@ Measured on an RTX 4070 SUPER at 2560x1440, 60 fps and 12 Mbps, with system audi
 
 ## The programs
 
-`Kiru.exe` records in the background, puts an icon in the tray, and has no console window. Right-click the icon for View clips, Edit clips, Settings, Open clips folder and Quit. Starting `Kiru.exe` again while it runs opens the Kiru window, or the built-in Settings window if Python wasn't installed.
+`Kiru.exe` records in the background, puts an icon in the tray, and has no console window. Right-click the icon for View clips, Edit clips, Settings, Open clips folder and Quit. Starting `Kiru.exe` opens the Kiru window, or a built-in one if Python wasn't installed. Closing the window leaves Kiru recording in the tray, and double-clicking the icon brings the window back. `Kiru.exe tray` starts recording without the window. Quit Kiru stops both.
 
 Kiru looks for `ffmpeg.exe` next to itself before PATH. On start it test-encodes one frame and shows a message if the encoder doesn't work (no NVIDIA card, say).
 
@@ -20,7 +20,7 @@ The Kiru window and the built-in Settings window have the same settings:
 - Microphone: Windows default, or any microphone Windows lists. Changing it takes effect within a few seconds, with no restart. If the chosen one is unplugged, Kiru uses the Windows default until it is back. `mic = false` in config.toml still turns the mic off.
 - Resolution (Native, 1440p, 1080p, 720p) and Frame rate (30, 60, 120). Native copies the screen straight to the graphics card's encoder. A lower resolution is scaled on the graphics card too (ffmpeg's gfxcapture), and it measured about 8% of one core at 720p and 10% at 1080p on a 1440p screen, with the encoder at 5% and 12%. Native 1440p60 measured 10% of a core and 18% on the encoder. The bitrate in config.toml (24 Mbps) is for 1440p at 60 fps and scales with the pixels and frames, so 1080p60 gets 13.5 Mbps. It used to be 12 Mbps, which left dark, busy scenes like foliage blocky: re-encoding a real THE FINALS clip scored 85 on VMAF at the old rate and 97 at the new one. A change restarts the recorder for a few seconds and empties the buffer; during a full recording it waits until the recording stops.
 - Screenshot: a PNG into `shots\`.
-- Bookmark (default Ctrl+F9): during a full recording, marks the moment. The marks are saved with the clip as `bookmarks`, in seconds from its start, and show as ticks on the viewer's seek bar. With no recording running it does nothing and says so.
+- Bookmark (default Ctrl+F9): during a full recording, marks the moment. The marks are saved with the clip as `bookmarks`, in seconds from its start, and show as ribbons on the timeline. With no recording running it does nothing and says so.
 - Full record: press once to start, again to stop. Everything in between is saved as one clip, with the same audio tracks. It costs no extra CPU, only disk, and the 4-minute limit does not apply.
 
 Each action takes as many keybinds as you like (defaults F9, F10, F11, Ctrl+F9). Click Add keybind, then press any key or combo such as `ctrl+shift+F9`, or type it in. Save applies it at once, no restart. A key works whatever else is held down: with F8 on Clip, Shift+F8 or Ctrl+F8 clips too, unless that exact combination is another action's keybind (Ctrl+F9 stays Bookmark). So other programs don't get those combinations while Kiru runs. The Windows key is the exception, and Alt+F4, Alt+Tab and Alt+Space are left to Windows. A key another program already owns is marked "taken by another program". Esc cancels a capture. The choices are in `app.toml` in the Kiru folder if you would rather edit text.
@@ -93,7 +93,7 @@ An agent can't watch video, so `extract_frames` gives it images and `trigger_sco
 
 ## The Kiru window
 
-`kiru_app.py` is one window with two tabs, Clips and Settings. `Kiru.exe` opens it when `setup.cmd` has made the `.venv` folder beside it. To use another Python, or another program altogether, set `app` in `config.toml`:
+`kiru_app.py` is one window with two tabs, Clips and Settings. `Kiru.exe` opens it when `setup.cmd` has made the `.venv` folder beside it. To use another Python, or another program altogether, set `app` in `config.toml`. Kiru adds the page to open: `clips`, `settings`, or `quit` to close.
 
     app = ['C:\path\to\pythonw.exe', 'C:\path\to\kiru\kiru_app.py']
 
@@ -101,7 +101,9 @@ Clips made with the Clip button are cut without re-encoding, so they can start u
 
 The three buttons run `clip_time.py` (`--do edit`, `clip` or `montage`, with `--clips id,id`) and save to `Val\`. Clips you ticked yourself still count as new for the next Clip Time. Cancel stops the job and deletes the half-made file.
 
-Space plays and pauses, up and down change the clip, left and right jump 5 seconds. Settings save by themselves, through `kiru-cli settings '<json>'`. The small pictures are kept in `thumbs\` and can be deleted. `python kiru_app.py --selftest` checks the logic.
+Space plays and pauses, up and down change the clip, left and right jump 5 seconds, B adds a bookmark or takes yours away. With the timeline selected (Tab), Shift+left and right go to the bookmark before and after. Bookmarks added here are kept in `marks.json`, so the clip's own files stay as they were.
+
+The styles are in `style.py`, one entry each in `STYLES`. What you change in Settings is kept in `style.json`. Settings save by themselves, through `kiru-cli settings '<json>'`. The small pictures are kept in `thumbs\` and can be deleted. `python kiru_app.py --selftest` checks the logic.
 
 ## Config
 

@@ -93,7 +93,7 @@ fn main() {
     };
     let rest = &args[1..];
     match cmd {
-        "run" => finish(daemon::run(cfg, false).map(|_| json!({ "stopped": true }))),
+        "run" => finish(daemon::run(cfg, false, false).map(|_| json!({ "stopped": true }))),
         "start" => finish(daemon::start(&cfg)),
         "stop" => finish(daemon::stop(&cfg)),
         "restart" => finish(daemon::stop(&cfg).and_then(|_| daemon::start(&cfg))),

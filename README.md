@@ -24,7 +24,7 @@ There is no account and nothing is uploaded. Every clip is a normal MP4 in a fol
 
    or press the green **Code** button on GitHub, choose **Download ZIP** and extract it. Put the folder somewhere it can stay.
 2. Double-click `setup.cmd` in that folder. It downloads `Kiru.exe` and [ffmpeg](https://ffmpeg.org), and installs two Python packages into the folder. It also adds Kiru to the Start menu. If you don't have Python it offers to install it.
-3. Double-click `Kiru.exe`. A small icon appears near the clock, and it is recording.
+3. Double-click `Kiru.exe`. Its window opens and it is recording. Closing the window doesn't stop it: Kiru stays by the clock as a small icon. To stop it, right-click the icon and choose Quit Kiru.
 
 Windows may warn you about `setup.cmd` or `Kiru.exe`, because they aren't signed. Choose More info, then Run anyway. If you would rather not run a downloaded exe, install [Rust](https://rustup.rs) and run `setup.cmd -Build`, which builds it from the source here.
 
@@ -39,9 +39,11 @@ To update, quit Kiru, run `git pull` (or download the ZIP again over the old fil
 | F11 | Start a full recording, and press again to stop it |
 | Ctrl+F9 | Bookmark this moment in a full recording |
 
-Double-click `Kiru.exe` again to open the window. It has two tabs, Clips and Settings. In Settings you can change the keys, the clip length (up to 4 minutes), the microphone, the resolution and the frame rate.
+Double-click the icon by the clock, or `Kiru.exe`, to get the window back. It has two tabs, Clips and Settings. In Settings you can change the keys, the clip length (up to 4 minutes), the microphone, the resolution and the frame rate.
 
-Click a clip to play it. The three buttons under the video work on that clip, or on every clip whose circle you tick:
+There are two styles to pick from in Settings, Black and blue and Cassette (after 1970s and 80s tape decks). You can change the colors and fonts of either one, and put them back.
+
+Click a clip to play it, and click the video to pause. Bookmarks hang over the timeline as ribbons: click one to go there, or press B to add one while you watch. The three buttons under the video work on that clip, or on every clip whose circle you tick:
 
 - **Edit down** cuts it to its good parts.
 - **Clip** saves each good moment as a short clip of its own.

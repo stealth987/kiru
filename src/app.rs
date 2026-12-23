@@ -161,7 +161,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             drop(guard); // the menu runs its own message loop, which would need the lock again
             match event {
                 WM_RBUTTONUP => show_menu(hwnd, !cfg.clip_time.is_empty()),
-                WM_LBUTTONDBLCLK => ui::open(cfg),
+                WM_LBUTTONDBLCLK => viewer::open(cfg),
                 _ => {}
             }
             0
@@ -183,6 +183,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     let _ = Command::new("explorer").arg(cfg.clips()).spawn();
                 }
                 M_QUIT => {
+                    ui::in_app(&cfg, "quit");
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
                 _ => {}

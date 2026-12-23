@@ -1,6 +1,6 @@
 [package]
 name = "kiru"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Tiny always-on screen clipper: ffmpeg does the work, this keeps it tidy and agent-friendly"
 

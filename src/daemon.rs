@@ -5,6 +5,7 @@ use crate::{
     config::{self, Config},
     keys, rec, sys,
     trig::{self, Hit},
+    viewer,
 };
 use serde_json::{json, Value};
 use std::{
@@ -118,7 +119,7 @@ fn coordinator(cfg: Config, rx: Receiver<Hit>) {
 }
 
 /// `tray` = show the tray icon and menu (the app does, `kiru-cli run` doesn't).
-pub fn run(cfg: Config, tray: bool) -> Result<(), String> {
+pub fn run(cfg: Config, tray: bool, window: bool) -> Result<(), String> {
     if let Some(p) = running(&cfg) {
         return Err(format!("already running (pid {p})"));
     }
@@ -156,6 +157,9 @@ pub fn run(cfg: Config, tray: bool) -> Result<(), String> {
     let c = cfg.clone();
     thread::spawn(move || coordinator(c, rx));
 
+    if window {
+        viewer::open(cfg.clone());
+    }
     let r = app::run_loop(&cfg, tray);
     let _ = fs::remove_file(cfg.pid_file());
     log(&cfg, "stopped");

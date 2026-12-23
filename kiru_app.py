@@ -1,41 +1,48 @@
 """Kiru, the app: your clips, three ways to cut them (Edit down, Clip, Montage) and the settings, in the Island style.
 
 Kiru.exe opens it (the `app` line in config.toml). It owns no logic of its own: clip_time.py does the cutting,
-kiru-cli.exe reads and saves the settings, Windows' own player shows the video. Controls come from island_ui.py.
+kiru-cli.exe reads and saves the settings, Windows' own player shows the video. Controls come from island_ui.py, looks from style.py.
 
-    pythonw kiru_app.py [clips | settings]
+    pythonw kiru_app.py [clips | settings | quit]
     python  kiru_app.py --selftest
 """
-import ctypes, json, math, os, re, subprocess, sys, time, unicodedata
+import ctypes, functools, json, math, os, re, subprocess, sys, time, unicodedata
 from ctypes import POINTER, byref, c_float, c_int, c_longlong, c_ubyte, c_ushort, c_void_p, c_wchar_p
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import QObject, QPointF, QProcess, QProcessEnvironment, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QIcon, QPainterPath, QPalette, QPen, QPixmap, QRegion, QTransform
+from PySide6.QtGui import QBrush, QColor, QConicalGradient, QFont, QFontDatabase, QFontInfo, QFontMetricsF, QIcon, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient, QRegion, QTransform
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QGridLayout, QHBoxLayout, QLabel, QLayout, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
 import clip_time as ct
 import island_ui as ui
+import style as st
 
 HERE = ct.HERE
 
 ui.SCALE = 1.1
-RAW, THUMBS = os.path.join(ct.HOME, "raw"), os.path.join(ct.HOME, "thumbs")
+RAW, THUMBS, MARKS = (os.path.join(ct.HOME, n) for n in ("raw", "thumbs", "marks.json"))
 NO_WINDOW = 0x08000000
 W = QFont.Weight
 ui.ICONS["frame"] = ui._SVG.format('<path d="M6 6.5v11l8-5.5zM18 6.5v11"/>')
+ui.ICONS["ribbon"] = ui._SVG.format('<path d="M7 4h10v16l-5-4.5L7 20z"/>')
 LEAN = math.tan(math.radians(18.4))  # how far the logo's cut leans, for every cut drawn in here
-FADED = QColor("#C4C4C4")  # on white: the part of a clip that gets thrown away
 
 
+@functools.lru_cache(maxsize=None)  # forgotten when the look changes
 def sign(px, weight=W.DemiBold):
-    """Titles, times and key names: Bahnschrift, the narrow road-sign letters that come with Windows."""
+    """The letters for titles, times and key names."""
     f = ui.font(px, weight)
-    f.setFamilies(["Bahnschrift", *ui.FAMILIES])
-    f.setStretch(87)
+    f.setFamilies([st.now["titles"], "Bahnschrift", *ui.FAMILIES])
+    if st.now["titles"] == "Bahnschrift":
+        f.setStretch(87)
     return f
 
+
+@functools.lru_cache(maxsize=None)
+def plain(px, weight=W.Normal):
+    return ui.font(px, weight)
 
 
 # ---- shape ----------------------------------------------------------------------------------------------
@@ -111,10 +118,16 @@ def fill(p, rect, r, color):
     p.drawPath(smooth_rrect(QRectF(rect), r))
 
 
-def ring(p, rect, r, color=ui.PAPER, inset=3):
+def stripes(p, x, y, band, h):
+    """The look's stripes, side by side and leaning like the cut. `x` is where the first one stands."""
+    for i, color in enumerate(st.now["stripes"]):
+        p.fillPath(piece(x + i * band, y, band + h * LEAN, h, 0, True, True, 0.5), QColor(color))
+
+
+def ring(p, rect, r, color=None, inset=3):
     """The focus ring: 2px, just inside the edge, on the same smooth path."""
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(color, 2))
+    p.setPen(QPen(color or ui.PAPER, 2))
     p.drawPath(smooth_rrect(QRectF(rect).adjusted(inset, inset, -inset, -inset), max(0, r - inset)))
 
 
@@ -189,6 +202,15 @@ def clips():
     return sorted(out, key=lambda m: (m["created"][:19], m["id"]), reverse=True)
 
 
+def read_marks():
+    """Bookmarks added in this window: {clip id: [seconds]}."""
+    try:
+        with open(MARKS, encoding="utf-8") as f:
+            return {i: [m for m in found if isinstance(m, (int, float))] for i, found in json.load(f).items() if isinstance(found, list)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 # ---- video: Windows' own player (MFPlay), through its COM table --------------------------------------------
 class PropVariant(ctypes.Structure):
     _fields_ = [("vt", c_ushort), ("pad", c_ushort * 3), ("i8", c_longlong), ("rest", c_longlong)]
@@ -207,6 +229,8 @@ def com(obj, slot, *args):
 
 
 class Video(QWidget):
+    clicked = Signal()
+
     def __init__(self):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
@@ -216,8 +240,14 @@ class Video(QWidget):
         self.setAccessibleName("Clip")
         self.player, self.rate, self.still = c_void_p(), 1.0, False
 
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
     def paintEngine(self):
         return None  # Windows draws in here, not Qt
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
 
     def call(self, slot, *args):
         return com(self.player, slot, *args) if self.player else -1
@@ -295,8 +325,17 @@ class Stage(QWidget):
         self.setMinimumSize(480, 270)
 
     def resizeEvent(self, _):
-        w = min(self.width(), self.height() * 16 // 9)
-        self.video.setGeometry((self.width() - w) // 2, 0, w, w * 9 // 16)
+        rim = round(ui.s(10)) if st.now["deck"] else 0
+        w = min(self.width() - 2 * rim, (self.height() - 2 * rim) * 16 // 9)
+        self.video.setGeometry((self.width() - w) // 2, rim, w, w * 9 // 16)
+
+    def refit(self):
+        self.resizeEvent(None)
+
+    def paintEvent(self, _):
+        if st.now["deck"]:  # the tube's dark frame
+            rim = round(ui.s(10))
+            fill(ui._painter(self), self.video.geometry().adjusted(-rim, -rim, rim, rim), ui.s(28), st.SCREEN)
 
 
 # ---- controls -------------------------------------------------------------------------------------------
@@ -321,6 +360,17 @@ class Btn(Keyed, ui.IBtn):
         if tip:
             self.setToolTip(tip)
 
+    def refit(self):
+        _, _, px, weight, _, _ = ui._KINDS[self._kind]
+        self._font = ui.font(px, weight)
+        self._fm = QFontMetricsF(self._font)
+        self._resize()
+
+    def _colors(self):
+        if self._kind in ("primary", "round"):
+            return ui._mix(st.now["button"], ui.HOVER["paper"], self._hov.pos), st.now["on_button"]
+        return super()._colors()
+
     def paintEvent(self, e):
         super().paintEvent(e)
         if self.hasFocus():
@@ -337,17 +387,26 @@ class SlideTabs(QWidget):
         self.setAccessibleName(name)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.bold, self.plain = ui.font(13, W.DemiBold), ui.font(13, W.Medium)
-        self.edge, x, self.boxes = ui.s(3), ui.s(3), []
-        for t in labels:
-            w = QFontMetricsF(self.bold).horizontalAdvance(t) + 2 * ui.s(pad)
-            self.boxes.append((x, w))
-            x += w
-        self.setFixedSize(math.ceil(x + self.edge), round(ui.s(height)))
+        self.edge, self.tall, self.pad = ui.s(3), height, pad
+        self.measure()
         self.x_, self.w_ = (ui.Spring(self, v, 20, 0.72) for v in self.boxes[index])
         for sp in (self.x_, self.w_):
             sp.changed.connect(self.update)
         self.describe()
+
+    def measure(self):
+        self.bold, self.plain = ui.font(13, W.DemiBold), ui.font(13, W.Medium)
+        x, self.boxes = self.edge, []
+        for t in self.labels:
+            w = QFontMetricsF(self.bold).horizontalAdvance(t) + 2 * ui.s(self.pad)
+            self.boxes.append((x, w))
+            x += w
+        self.setFixedSize(math.ceil(x + self.edge), round(ui.s(self.tall)))
+
+    def refit(self):
+        self.measure()
+        self.x_.to(self.boxes[self.index][0])
+        self.w_.to(self.boxes[self.index][1])
 
     def describe(self):
         self.setAccessibleDescription(f"{self.labels[self.index]}, {self.index + 1} of {len(self.labels)}")
@@ -382,7 +441,7 @@ class SlideTabs(QWidget):
         for i, (x, w) in enumerate(self.boxes):
             on = max(0.0, min(pill.right(), x + w) - max(pill.left(), x)) / w
             p.setFont(self.bold if i == self.index else self.plain)
-            p.setPen(ui._mix(ui.PAPER, ui.INK, on * 2 - 0.5))
+            p.setPen(ui._mix(ui.PAPER, st.now["on_accent"], on * 2 - 0.5))
             p.drawText(QRectF(x, 0, w, r.height()), ui.CENTER, self.labels[i])
         if self.hasFocus():
             p.setClipping(False)
@@ -390,12 +449,55 @@ class SlideTabs(QWidget):
 
 
 class Label(QLabel):
-    def __init__(self, text="", px=13, weight=W.Normal, color=ui.PAPER, wrap=False, font=None):
+    """Words in one of the look's colors: "text", "muted" or "accent"."""
+
+    def __init__(self, text="", px=13, weight=W.Normal, color="text", wrap=False):
         super().__init__(text)
+        self.spec, self.color = (px, weight), color
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setFont(font or ui.font(px, weight, tabular=True))
-        self.setStyleSheet(f"color: {color.name()}; background: transparent;")
         self.setWordWrap(wrap)
+        self.refit()
+
+    def refit(self):
+        self.setFont(self.letters())
+        self.setStyleSheet(f"color: {self.ink().name()}; background: transparent;")
+
+    def letters(self):
+        return ui.font(*self.spec, tabular=True)
+
+    def ink(self):
+        return st.now[self.color]
+
+
+class Title(Label):
+    def __init__(self, text="", px=22, weight=W.DemiBold, color="text"):
+        super().__init__(text, px, weight, color)
+
+    def letters(self):
+        return sign(*self.spec)
+
+
+class Counter(Title):
+    """The time. On a tape deck it is lit digits in a dark window."""
+
+    def refit(self):
+        super().refit()
+        self.setContentsMargins(*(round(ui.s(v)) for v in ((12, 6, 12, 6) if st.now["deck"] else (0, 0, 0, 0))))
+
+    def letters(self):
+        if not st.now["deck"]:
+            return super().letters()
+        f = ui.font(16, W.DemiBold)
+        f.setFamilies(["Cascadia Mono", "Consolas"])
+        return f
+
+    def ink(self):
+        return st.readable(st.now["accent"], st.SCREEN, 4.5) if st.now["deck"] else super().ink()
+
+    def paintEvent(self, e):
+        if st.now["deck"]:
+            fill(ui._painter(self), self.rect(), ui.s(8), st.SCREEN)
+        super().paintEvent(e)
 
 
 class Tick(Keyed, ui._Ctl):
@@ -438,7 +540,6 @@ class ClipRow(Keyed, ui._Ctl):
         self.sub, self.long = when(m["created"])[1], clock(m.get("duration") or 0)
         self.cut = m.get("reason") in ("combine", "trim")
         self.setAccessibleName(f"{self.title}, {', '.join(when(m['created']))}, {self.long}")
-        self.fonts = ui.font(13, W.Medium), ui.font(12), sign(14)
         self.keyed()
         self.tick = Tick(self)
         self.start_day("")
@@ -459,7 +560,7 @@ class ClipRow(Keyed, ui._Ctl):
         e.ignore() if e.key() == Qt.Key.Key_Space else super().keyPressEvent(e)  # Space is play and pause
 
     def paintEvent(self, _):
-        p = ui._painter(self)
+        p, fonts = ui._painter(self), (plain(13, W.Medium), plain(12), sign(14))
         if self.day:
             p.setFont(sign(16))
             p.setPen(ui.PAPER)
@@ -481,12 +582,12 @@ class ClipRow(Keyed, ui._Ctl):
                 p.fillPath(shape, ui.SURFACE)
         x += w + ui.s(12)
         room = self.tick.x() - x
-        long = QFontMetricsF(self.fonts[2]).horizontalAdvance(self.long)
-        for text, f, color, dy, wide in ((self.title, self.fonts[0], ui.PAPER, 13, room), (self.sub, self.fonts[1], ui.MUTED, 32, room - long)):
+        long = QFontMetricsF(fonts[2]).horizontalAdvance(self.long)
+        for text, f, color, dy, wide in ((self.title, fonts[0], ui.PAPER, 13, room), (self.sub, fonts[1], ui.MUTED, 32, room - long)):
             p.setFont(f)
             p.setPen(color)
             p.drawText(QRectF(x, r.top() + ui.s(dy), wide, ui.s(18)), ui.VCENTER_L, QFontMetricsF(f).elidedText(text, Qt.TextElideMode.ElideRight, wide))
-        p.setFont(self.fonts[2])
+        p.setFont(fonts[2])
         p.drawText(QRectF(x + room - long, r.top() + ui.s(32), long + 1, ui.s(18)), ui.VCENTER_L, self.long)
         if self.hasFocus():
             ring(p, r, ui.s(14), inset=1)
@@ -504,7 +605,6 @@ class CutButton(Keyed, ui._Ctl):
     def __init__(self, do, name, left, right):
         super().__init__()
         self.do, self.name, self.what, self.left, self.right = do, name, "", left, right
-        self.fonts = sign(19), ui.font(12)
         self.keyed()
 
     def say(self, what):
@@ -514,18 +614,17 @@ class CutButton(Keyed, ui._Ctl):
 
     def resizeEvent(self, _):  # clicks belong to the leaning shape, up to the middle of the gap
         g, w, h = ui.s(3), self.width(), self.height()
-        d = h * LEAN
-        self.setMask(QRegion(piece(-g if self.left else 0, 0, w + g * (self.left + self.right), h, 0.1, self.left, self.right, 0.1).toFillPolygon().toPolygon()) if d else QRegion())
+        self.setMask(QRegion(piece(-g if self.left else 0, 0, w + g * (self.left + self.right), h, 0.1, self.left, self.right, 0.1).toFillPolygon().toPolygon()))
 
     def paintEvent(self, _):
         p = ui._painter(self)
         p.setOpacity(1 if self.isEnabled() else 0.4)
         self._apply_press(p)
         w, h = self.width(), self.height()
-        p.fillPath(piece(0, 0, w, h, ui.s(18), self.left, self.right, ui.s(4)), ui._mix(ui.PAPER, ui.HOVER["paper"], self._hov.pos))
+        p.fillPath(piece(0, 0, w, h, ui.s(18), self.left, self.right, ui.s(4)), ui._mix(st.now["button"], ui.HOVER["paper"], self._hov.pos))
         x = ui.s(20) + (h * LEAN * 0.7 if self.left else 0)
         end = w - ui.s(18) - (h * LEAN * 0.7 if self.right else 0)
-        for text, f, color, y in ((self.name, self.fonts[0], ui.INK, 10), (self.what, self.fonts[1], QColor("#4A4A4A"), 33)):
+        for text, f, color, y in ((self.name, sign(19), st.now["on_button"], 10), (self.what, plain(12), ui._mix(st.now["on_button"], st.now["button"], 0.29), 33)):
             p.setFont(f)
             p.setPen(color)
             p.drawText(QRectF(x, ui.s(y), end - x, ui.s(22)), ui.VCENTER_L, QFontMetricsF(f).elidedText(text, Qt.TextElideMode.ElideRight, end - x))
@@ -534,7 +633,7 @@ class CutButton(Keyed, ui._Ctl):
             for bars, y in zip(SKETCH[self.do], (19, 36)):
                 self.bars(p, bars, end - wide, ui.s(y), wide, ui.s(9))
         if self.hasFocus():
-            p.setPen(QPen(ui.INK, 2))
+            p.setPen(QPen(st.now["on_button"], 2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(piece(4, 4, w - 8, h - 8, ui.s(15), self.left, self.right, ui.s(3)))
 
@@ -543,7 +642,7 @@ class CutButton(Keyed, ui._Ctl):
             for i, (a, b, kept) in enumerate(bar):
                 first, last = i == 0, i == len(bar) - 1
                 lap = 0 if last else h * LEAN - 1.5  # neighbours share the leaning edge, a hair apart
-                p.fillPath(piece(x + a * wide / 100, y, (b - a) * wide / 100 + lap, h, 2, not first, not last, 0.5), ui.INK if kept else FADED)
+                p.fillPath(piece(x + a * wide / 100, y, (b - a) * wide / 100 + lap, h, 2, not first, not last, 0.5), st.now["on_button"] if kept else ui._mix(st.now["on_button"], st.now["button"], 0.77))
 
 
 class CutBar(QWidget):
@@ -556,8 +655,19 @@ class CutBar(QWidget):
         for b in buttons:
             b.setParent(self)
 
+    def gap(self):
+        return round(ui.s(34 if st.now["stripes"] else 6))  # room for the stripes between the pieces
+
+    def refit(self):
+        self.resizeEvent(None)
+
+    def paintEvent(self, _):
+        p, h, edge = ui._painter(self), self.height(), ui.s(6)
+        for b in self.buttons[:-1] if st.now["stripes"] else ():
+            stripes(p, b.geometry().right() + 1 - h * LEAN + edge, 0, (self.gap() - 2 * edge) / len(st.now["stripes"]), h)
+
     def resizeEvent(self, _):
-        w, h, gap = self.width(), self.height(), round(ui.s(6))
+        w, h, gap = self.width(), self.height(), self.gap()
         lean, x = round(h * LEAN), 0
         room = w + 2 * lean - 2 * gap
         for i, b in enumerate(self.buttons):
@@ -571,31 +681,34 @@ class Cap(Keyed, ui._Ctl):
 
     def __init__(self, text, px=15, tip=""):
         super().__init__()
-        self.px, self.f = px, sign(px)
+        self.px = px
         self.keyed()
         self.setText(text)
         if tip:
             self.setToolTip(tip)
 
+    def refit(self):
+        self.setText(self._text)
+
     def setText(self, text):
         self._text = text
         self.setAccessibleName(text)
         h = ui.s(self.px * 2.5)
-        self.setFixedSize(round(max(h * 1.08, QFontMetricsF(self.f).horizontalAdvance(text) + ui.s(self.px * 1.7))), round(h))
+        self.setFixedSize(round(max(h * 1.08, QFontMetricsF(sign(self.px)).horizontalAdvance(text) + ui.s(self.px * 1.7))), round(h))
         self.update()
 
     def paintEvent(self, _):
         p = ui._painter(self)
         r, low = QRectF(self.rect()), self.height() * 0.1
         down = low * (1 - max(0.0, self._press.pos)) * 8  # pressing it moves the key, like a real one
-        fill(p, r, self.height() * 0.24, QColor("#4A4A4A"))
+        fill(p, r, self.height() * 0.24, ui._mix(st.now["button"], st.BLACK, 0.71))
         face = r.adjusted(0, min(low, down), 0, -low + min(low, down))
-        fill(p, face, self.height() * 0.24, ui._mix(ui.PAPER, ui.HOVER["paper"], self._hov.pos))
-        p.setFont(self.f)
-        p.setPen(ui.INK)
+        fill(p, face, self.height() * 0.24, ui._mix(st.now["button"], ui.HOVER["paper"], self._hov.pos))
+        p.setFont(sign(self.px))
+        p.setPen(st.now["on_button"])
         p.drawText(face, ui.CENTER, self._text)
         if self.hasFocus():
-            ring(p, face, self.height() * 0.24, ui.INK)
+            ring(p, face, self.height() * 0.24, st.now["on_button"])
 
 
 class Card(QWidget):
@@ -613,9 +726,9 @@ class Working(Card):
     def __init__(self):
         super().__init__()
         self.setFixedHeight(round(ui.s(68)))
-        self.text, self.took, self.stop = Label(font=sign(19)), Label(font=sign(15), color=ui.MUTED), Btn("Stop")
+        self.text, self.took, self.stop = Title("", 19), Title("", 15, color="muted"), Btn("Stop")
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(*(round(ui.s(v)) for v in (22, 6, 18, 18)))
+        self.refit()
         lay.addWidget(self.text)
         lay.addSpacing(round(ui.s(12)))
         lay.addWidget(self.took)
@@ -623,6 +736,32 @@ class Working(Card):
         lay.addWidget(self.stop)
         self.began, self.timer = 0.0, QTimer(self, interval=33)
         self.timer.timeout.connect(self.tick)
+
+    def refit(self):
+        self.layout().setContentsMargins(*(round(ui.s(v)) for v in ((112, 4, 18, 4) if st.now["deck"] else (22, 6, 18, 18))))
+
+    def tape(self, p):
+        """A cassette whose reels turn while the job runs."""
+        w, h = ui.s(78), ui.s(50)
+        r = QRectF(ui.s(18), (self.height() - h) / 2, w, h)
+        fill(p, r, ui.s(7), st.now["button"])
+        band = ui.s(3)
+        for i, color in enumerate(st.now["stripes"]):
+            p.fillRect(QRectF(r.left() + ui.s(6), r.top() + ui.s(6) + i * band, w - ui.s(12), band + 0.5), QColor(color))
+        glass = QRectF(r.left() + ui.s(12), r.top() + ui.s(21), w - ui.s(24), ui.s(21))
+        fill(p, glass, glass.height() / 2, st.SCREEN)
+        turn = 0 if ui.REDUCED_MOTION else (time.monotonic() - self.began) * 150 % 360
+        for x in (glass.left() + glass.height() / 2, glass.right() - glass.height() / 2):
+            p.save()
+            p.translate(x, glass.center().y())
+            p.rotate(-turn)
+            p.setPen(QPen(st.now["back"], ui.s(2.5)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(0, 0), ui.s(6.5), ui.s(6.5))
+            for _ in range(3):
+                p.rotate(120)
+                p.drawLine(QPointF(0, ui.s(3.2)), QPointF(0, ui.s(6)))
+            p.restore()
 
     def start(self):
         self.began = time.monotonic()
@@ -635,6 +774,8 @@ class Working(Card):
     def paintEvent(self, e):
         super().paintEvent(e)
         p = ui._painter(self)
+        if st.now["deck"]:
+            return self.tape(p)
         x, w, h = ui.s(22), self.width() - 2 * ui.s(22), ui.s(4)
         bar = QRectF(x, self.height() - ui.s(16), w, h)
         fill(p, bar, h, ui.RAIL_TRACK)
@@ -645,20 +786,56 @@ class Working(Card):
 
 
 class Strip(ui.Seekbar):
-    """The clip as a strip of its own frames, to click or drag through. What hasn't played yet is darker, and a blue
-    slash marks each bookmark. The arrow keys jump 5 seconds."""
+    """The clip as a strip of its own frames, to click or drag through. What hasn't played yet is darker, and a ribbon
+    hangs over each bookmark: click one to go there. The arrow keys jump 5 seconds, or with Shift to the next bookmark."""
     FRAMES = 10
 
     def __init__(self):
         super().__init__()
-        self.marks, self.length, self.pix = [], 0.0, None
+        self.marks, self.length, self.pix, self.over = [], 0.0, None, None
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setMouseTracking(True)
 
     def resizeEvent(self, _):
         self.setFixedHeight(round(self.width() * 9 / 16 / self.FRAMES))
 
+    def at(self, mark):
+        return 2 + mark / self.length * (self.width() - 4)
+
+    def ribbon(self, pos):
+        """The bookmark whose ribbon is under the mouse."""
+        near = [m for m in self.marks if abs(self.at(m) - pos.x()) <= ui.s(9)] if self.length and pos.y() <= ui.s(24) else []
+        return min(near, key=lambda m: abs(self.at(m) - pos.x()), default=None)
+
+    def jump(self, t):
+        self.setValue(t / self.length)
+        self.changed.emit(self._v)
+
+    def mousePressEvent(self, e):
+        m = self.ribbon(e.position())
+        if m is None:
+            super().mousePressEvent(e)
+        elif e.button() == Qt.MouseButton.LeftButton:
+            self.jump(m)
+
+    def mouseMoveEvent(self, e):
+        super().mouseMoveEvent(e)
+        m = self.ribbon(e.position())
+        if m != self.over:
+            self.over = m
+            self.setToolTip("" if m is None else f"Bookmark {self.marks.index(m) + 1} of {len(self.marks)}, at {clock(m)}")
+            self.update()
+
+    def leaveEvent(self, _):
+        self.over = None
+        self.update()
+
     def keyPressEvent(self, e):
         by = {Qt.Key.Key_Left: -5, Qt.Key.Key_Right: 5}.get(e.key())
+        if by and self.length and e.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            here = self._v * self.length
+            ahead = [m for m in self.marks if m > here + 0.3] if by > 0 else [m for m in reversed(self.marks) if m < here - 0.3]
+            return self.jump(ahead[0]) if ahead else None
         if by and self.length:
             self.setValue(self._v + by / self.length)
             self.changed.emit(self._v)
@@ -669,16 +846,20 @@ class Strip(ui.Seekbar):
         p = ui._painter(self)
         r = QRectF(self.rect())
         shape, at = smooth_rrect(r, ui.s(10)), 2 + self._v * (r.width() - 4)
-        p.fillPath(shape, QColor("#1C1C1C"))
+        p.fillPath(shape, ui._mix(ui.INK, ui.PAPER, 0.11))
         if self.pix:
             picture(p, shape, r, self.pix)
         rest = QPainterPath()
         rest.addRect(r.adjusted(at, 0, 0, 0))
         p.fillPath(shape.intersected(rest), QColor(0, 0, 0, 150))
-        for b in self.marks if self.length else ():
-            x = b / self.length * r.width()
-            p.fillPath(piece(x - r.height() * LEAN / 2, 0, r.height() * LEAN + ui.s(3), r.height(), 1, True, True, 1), ui.ACCENT)
-        p.fillRect(QRectF(at - 1.5, 0, 3, r.height()), ui.PAPER)
+        p.fillRect(QRectF(at - 1.5, 0, 3, r.height()), max(ui.PAPER, ui.INK, key=st.light))
+        for m in self.marks if self.length else ():
+            grow = ui.s(2) if m == self.over else 0
+            x, w, h = self.at(m), ui.s(6.5) + grow / 2, ui.s(20) + grow
+            flag = soft([(x - w, -4, 1), (x + w, -4, 1), (x + w, h, 1.5), (x, h - ui.s(5), 1), (x - w, h, 1.5)])
+            p.setPen(QPen(st.now["on_accent"], 1.5))
+            p.setBrush(ui.ACCENT)
+            p.drawPath(flag)
         if self.hasFocus():
             ring(p, r, ui.s(10), inset=1)
 
@@ -715,12 +896,12 @@ class NoClips(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.key, self.head, self.more = Cap("F9", 40), Label(font=sign(30)), Label("", 15, color=ui.MUTED, wrap=True)
+        self.key, self.head, self.more = Cap("F9", 40), Title("", 30), Label("", 15, color="muted", wrap=True)
         self.key.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.key.setCursor(Qt.CursorShape.ArrowCursor)
         self.more.setFixedWidth(round(ui.s(460)))
         self.begin = Btn("Start recording", kind="primary")
-        self.begin.clicked.connect(lambda: subprocess.Popen([ct.VIEWER], cwd=HERE))
+        self.begin.clicked.connect(lambda: subprocess.Popen([ct.VIEWER, "tray"], cwd=HERE))
         words = box(QVBoxLayout, self.head, self.more, self.begin, gap=12)
         self.setLayout(box(QVBoxLayout, None, box(QHBoxLayout, self.key, words, None, gap=32), None, None, margins=(72, 0, 0, 0)))
         words.setAlignment(self.begin, Qt.AlignmentFlag.AlignLeft)
@@ -741,14 +922,21 @@ class NoClips(QWidget):
             self.more.setText(f"Start it and leave it running while you play. Then {key_name(keys[0])} saves the {a.get('clip_seconds', 30)} seconds that just happened.")
 
 
+class Scroll(QScrollArea):
+    def refit(self):
+        t = ui.PAPER
+        bar = ui.SCROLLBAR.replace("rgba(255,255,255,", f"rgba({t.red()},{t.green()},{t.blue()},")
+        self.setStyleSheet("QScrollArea { background: transparent; }" + bar)
+
+
 def scroll(inner):
-    area = QScrollArea()
+    area = Scroll()
     area.setWidget(inner)
     area.setWidgetResizable(True)
     area.setFrameShape(QScrollArea.Shape.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    area.setStyleSheet("QScrollArea { background: transparent; }" + ui.SCROLLBAR)
+    area.refit()
     inner.setAutoFillBackground(False)
     area.viewport().setAutoFillBackground(False)
     return area
@@ -800,7 +988,7 @@ class ClipsPage(QWidget):
         self.col = box(QVBoxLayout, gap=4, margins=(0, 0, 6, 0))
         self.col.addStretch(1)
         self.list.setLayout(self.col)
-        self.picked, self.clear = Label("", 12, color=ui.MUTED), Btn("Pick none")
+        self.picked, self.clear = Label("", 12, color="muted"), Btn("Pick none")
         self.clear.clicked.connect(self.untick)
         side = QWidget()
         side.setFixedWidth(SIDE)
@@ -814,13 +1002,16 @@ class ClipsPage(QWidget):
         self.video, self.bar = Video(), Strip()
         self.play = Btn(icon="play", kind="round", tip="Play")
         step = Btn(icon="frame", kind="ghost", tip="One frame forward")
-        self.time = Label("0:00 / 0:00", font=sign(18, W.Medium))
+        self.time = Counter("0:00 / 0:00", 18, W.Medium)
         self.speeds = [0.25, 0.5, 1.0, 2.0]
-        speed = SlideTabs(["\u00bcx", "\u00bdx", "1x", "2x"], 2, "Speed", 30, 12)
-        film, folder = Btn("Edit in FilmCraft"), Btn("Show file")
-        film.setToolTip("Makes a FilmCraft project with your newest clips")
+        speed = SlideTabs(["\u00bcx", "\u00bdx", "1x", "2x"], 2, "Speed", 30, 9)
+        film, folder = Btn("FilmCraft"), Btn("Show file")
+        film.setToolTip("Edit your newest clips in FilmCraft")
         film.setVisible(os.path.exists(os.path.join(ct.config().get("filmcraft_dir") or r"C:\Program Files\FilmCraft", "filmcraft.exe")))
+        ribbon = Btn(icon="ribbon", kind="ghost", tip="Bookmark this moment (B)")
+        ribbon.clicked.connect(self.mark)
         self.play.clicked.connect(self.toggle)
+        self.video.clicked.connect(lambda: self.now and self.toggle())
         step.clicked.connect(lambda: self.video.call(STEP))
         speed.picked.connect(lambda i: self.video.set_rate(self.speeds[i]))
         film.clicked.connect(lambda: subprocess.Popen([ct.VIEWER, "edit"], cwd=HERE))
@@ -837,8 +1028,8 @@ class ClipsPage(QWidget):
         self.tray.addWidget(CutBar(list(self.cuts.values())))
         self.tray.addWidget(self.working)
         self.tray.setFixedHeight(round(ui.s(68)))
-        self.note = Label("", 13, color=ui.MUTED)
-        controls = box(QHBoxLayout, self.play, step, self.time, None, speed, film, folder, gap=12)
+        self.note = Label("", 13, color="muted")
+        controls = box(QHBoxLayout, self.play, step, ribbon, self.time, None, speed, film, folder, gap=8)
         right = box(QVBoxLayout, self.bar, controls, self.tray, self.note, gap=12)
         right.insertWidget(0, Stage(self.video), 1)
         full, self.none, self.stage = QWidget(), NoClips(), QStackedWidget()
@@ -931,7 +1122,7 @@ class ClipsPage(QWidget):
                 r.current = r is self.rows[i]
                 r.update()
         self.length, self.want = 0.0, None
-        self.bar.marks, self.bar.length, self.bar.pix = [b for b in self.now.get("bookmarks") or []], 0.0, None
+        self.bar.marks, self.bar.length, self.bar.pix = self.marks(), 0.0, None
         self.bar.setValue(0)
         self.pool.start(Frames(self.now, Strip.FRAMES, self.stripped), 1)  # before any thumbnails still waiting
         self.opened.emit(self.rows[i].title, ", ".join(when(self.now["created"])))
@@ -949,6 +1140,23 @@ class ClipsPage(QWidget):
                 self.video.seek(0)
             self.video.call(PLAY)
 
+    def marks(self):
+        """The open clip's bookmarks: the ones from its recording, and the ones added here (kept in marks.json)."""
+        return sorted({*(self.now.get("bookmarks") or []), *read_marks().get(self.now["id"], [])})
+
+    def mark(self):
+        """Bookmark the moment on screen, or take away the one you added there."""
+        if not (self.now and self.length):
+            return
+        at, every = round(self.bar.value() * self.length, 1), read_marks()
+        mine = every.get(self.now["id"], [])
+        near = [m for m in mine if abs(m - at) < 1]
+        every[self.now["id"]] = [m for m in mine if m not in near] if near else sorted([*mine, at])
+        st.write(MARKS, every)
+        self.bar.marks = self.marks()
+        self.bar.update()
+        self.say(f"Bookmark at {clock(near[0] if near else at)} " + ("removed." if near else "added."))
+
     def drag(self, v):
         self.want, self.hold = v * self.length, time.monotonic() + 0.3
 
@@ -962,7 +1170,10 @@ class ClipsPage(QWidget):
         at = 0 if self.video.still else self.length if state == 1 else min(self.video.seconds(POSITION), self.length)  # 1: stopped at the end
         if self.length and time.monotonic() > self.hold:
             self.bar.setValue(at / self.length)
-        self.time.setText(f"{clock(at)} / {clock(self.length)}")
+        text = f"{clock(at)} / {clock(self.length)}"
+        if len(text) != len(self.time.text()):
+            QTimer.singleShot(0, self.window().fit)  # an hour long recording has a wider time
+        self.time.setText(text)
         icon = "pause" if state == PLAYING and not self.video.still else "play"
         if self.play._icon != icon:
             self.play._icon = icon
@@ -1087,14 +1298,13 @@ class Pick(Keyed, ui._Ctl):
         self.text, self.on = text, False
         self.setFixedHeight(round(ui.s(40)))
         self.setAccessibleName(text)
-        self.f = ui.font(13)
         self.keyed()
 
     def paintEvent(self, _):
         p = ui._painter(self)
         r = QRectF(self.rect())
         fill(p, r, ui.s(12), ui.SURFACE2 if self.on else ui._alpha(ui.SURFACE, ui.SURFACE.alpha() * self._hov.pos))
-        p.setFont(self.f)
+        p.setFont(plain(13))
         p.setPen(ui.PAPER)
         p.drawText(r.adjusted(ui.s(14), 0, -ui.s(40), 0), ui.VCENTER_L, self.text)
         if self.on:
@@ -1104,8 +1314,275 @@ class Pick(Keyed, ui._Ctl):
             ring(p, r, ui.s(12), inset=1)
 
 
+class StyleTile(Keyed, ui._Ctl):
+    """A look, shown as a small Kiru window wearing it."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.name, self.look, self.on = name, st.resolve(name), False
+        self.setFixedSize(round(ui.s(216)), round(ui.s(152)))
+        self.setAccessibleName(self.look["name"])
+        self.keyed()
+
+    def show_look(self, own, on):
+        self.look, self.on = st.resolve(self.name, own), on
+        self.setAccessibleDescription("in use" if on else "")
+        self.update()
+
+    def paintEvent(self, _):
+        p, c = ui._painter(self), self.look
+        w, h = self.width(), ui.s(122)
+        if self.on or self._hov.pos > 0.01:
+            fill(p, QRectF(0, 0, w, h), ui.s(18), ui.ACCENT if self.on else ui._alpha(ui.SURFACE2, ui.SURFACE2.alpha() * self._hov.pos))
+        r = QRectF(0, 0, w, h).adjusted(4, 4, -4, -4)
+        fill(p, r, ui.s(15), c["back"])
+        x, y, e = r.left() + ui.s(14), r.top() + ui.s(11), r.right() - ui.s(14)
+        f = QFont(sign(18))
+        f.setFamilies([c["titles"], "Bahnschrift", "Segoe UI"])
+        f.setStretch(87 if c["titles"] == "Bahnschrift" else 100)
+        p.setFont(f)
+        p.setPen(c["text"])
+        p.drawText(QRectF(x, y - ui.s(2), e - x, ui.s(24)), ui.VCENTER_L, "Kiru")
+        fill(p, QRectF(e - ui.s(42), y + ui.s(3), ui.s(42), ui.s(15)), ui.s(8), c["accent"])
+        screen = QRectF(x, y + ui.s(28), e - x, ui.s(36))
+        fill(p, screen, ui.s(7), st.SCREEN if c["deck"] else ui._mix(c["back"], c["text"], 0.14))
+        lean = screen.height() * LEAN
+        for i, color in enumerate(c["stripes"]):
+            p.fillPath(piece(screen.center().x() - ui.s(24) + i * ui.s(9), screen.top(), ui.s(9) + lean, screen.height(), 0, True, True, 0.5), QColor(color))
+        bh, gap = ui.s(17), ui.s(3)
+        d, third = bh * LEAN, (e - x - 2 * gap) / 3
+        for i in range(3):
+            p.fillPath(piece(x + i * (third + gap), screen.bottom() + ui.s(9), third + (d if i < 2 else 0), bh, ui.s(5), i > 0, i < 2, 1), c["button"])
+        p.setFont(plain(13, W.DemiBold if self.on else W.Medium))
+        p.setPen(ui.PAPER)
+        p.drawText(QRectF(ui.s(6), h + ui.s(6), w, ui.s(20)), ui.VCENTER_L, c["name"])
+        if self.hasFocus():
+            ring(p, QRectF(0, 0, w, h), ui.s(18))
+
+
+class Wheel(QWidget):
+    """Every hue around the edge, paler toward the middle. The slider next to it sets how bright."""
+    picked = Signal(QColor)
+
+    def __init__(self):
+        super().__init__()
+        self.c = QColor("#FFFFFF")
+        self.setFixedSize(round(ui.s(176)), round(ui.s(176)))
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setAccessibleName("Color wheel")
+
+    def set(self, c):
+        """Show a color. A grey has no hue of its own, so the last one is kept."""
+        self.c = QColor.fromHsvF(c.hsvHueF() if c.hsvHueF() >= 0 else max(0, self.c.hsvHueF()), c.hsvSaturationF(), c.valueF())
+        self.update()
+
+    def pick(self, hue, sat):
+        # on black every hue is still black, so brighten it enough to see what was picked
+        self.c = QColor.fromHsvF(hue % 1, min(1, max(0, sat)), max(0.2, self.c.valueF()))
+        self.update()
+        self.picked.emit(self.c)
+
+    def mousePressEvent(self, e):
+        if e.buttons() & Qt.MouseButton.LeftButton:
+            d = e.position() - QPointF(self.width() / 2, self.height() / 2)
+            self.pick(math.atan2(-d.y(), d.x()) / math.tau, math.hypot(d.x(), d.y()) / (self.width() / 2 - 4))
+
+    mouseMoveEvent = mousePressEvent
+
+    def keyPressEvent(self, e):
+        turn = {Qt.Key.Key_Left: (0.01, 0), Qt.Key.Key_Right: (-0.01, 0), Qt.Key.Key_Up: (0, 0.04), Qt.Key.Key_Down: (0, -0.04)}.get(e.key())
+        e.ignore() if turn is None else self.pick(max(0, self.c.hsvHueF()) + turn[0], self.c.hsvSaturationF() + turn[1])
+
+    def paintEvent(self, _):
+        p, mid, r = ui._painter(self), QPointF(self.width() / 2, self.height() / 2), self.width() / 2 - 4
+        hues, pale = QConicalGradient(mid, 0), QRadialGradient(mid, r)
+        for i in range(13):
+            hues.setColorAt(i / 12, QColor.fromHsvF(i / 12 % 1, 1, 1))
+        pale.setColorAt(0, QColor(255, 255, 255))
+        pale.setColorAt(1, QColor(255, 255, 255, 0))
+        p.setPen(ui.NOPEN)
+        for g in (hues, pale):
+            p.setBrush(g)
+            p.drawEllipse(mid, r, r)
+        a, d = max(0, self.c.hsvHueF()) * math.tau, self.c.hsvSaturationF() * r
+        at = QPointF(mid.x() + math.cos(a) * d, mid.y() - math.sin(a) * d)
+        p.setBrush(self.c)
+        p.setPen(QPen(st.BLACK, 4))
+        p.drawEllipse(at, ui.s(8), ui.s(8))
+        p.setPen(QPen(st.WHITE, 2))
+        p.drawEllipse(at, ui.s(8), ui.s(8))
+        if self.hasFocus():
+            p.setPen(QPen(ui.PAPER, 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(mid, r + 2.5, r + 2.5)
+
+
+class Fonts(QListWidget):
+    """Every font on this PC, each written in itself."""
+
+    def __init__(self, owner, current, chosen):
+        super().__init__(owner)
+        self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        t, back = ui.PAPER, ui._mix(ui.INK, ui.PAPER, 0.12).name()
+        self.setStyleSheet(f"QListWidget {{ background: {back}; color: {t.name()}; border: none; outline: none; padding: 6px; }}"
+                           f"QListWidget::item {{ padding: 5px 10px; border-radius: 9px; }} QListWidget::item:selected {{ background: {ui.ACCENT.name()}; color: {st.now['on_accent'].name()}; }}"
+                           + ui.SCROLLBAR.replace("rgba(255,255,255,", f"rgba({t.red()},{t.green()},{t.blue()},"))
+        latin = QFontDatabase.WritingSystem.Latin
+        for name in QFontDatabase.families(latin):
+            if name[0] != "@" and QFontDatabase.isSmoothlyScalable(name) and QFontDatabase.WritingSystem.Symbol not in QFontDatabase.writingSystems(name):
+                item = QListWidgetItem(name, self)
+                f = QFont(name)
+                f.setPixelSize(round(ui.s(15)))
+                item.setFont(f)
+                if name == current:
+                    self.setCurrentItem(item)
+        pick = lambda item: (chosen(item.text()), self.close())  # noqa: E731
+        self.itemClicked.connect(pick)
+        self.itemActivated.connect(pick)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.setMask(QRegion(smooth_rrect(QRectF(self.rect()), ui.s(12)).toFillPolygon().toPolygon()))
+
+
+class StylePicker(QWidget):
+    """The looks, and under them the wheel and the fonts that change the one in use."""
+    changed = Signal()
+    PARTS = (("text", "Text"), ("accent", "Highlight"), ("button", "Buttons"), ("back", "Background"))
+
+    def __init__(self):
+        super().__init__()
+        self.name, self.own = st.load()
+        self.saver = QTimer(self, singleShot=True, interval=400)
+        self.saver.timeout.connect(self.save)
+        self.tiles = {n: StyleTile(n) for n in st.STYLES}
+        for n, tile in self.tiles.items():
+            tile.clicked.connect(lambda n=n: self.wear(n))
+        self.more = Btn("Change its colors and fonts")
+        self.more.clicked.connect(lambda: self.unfold(self.panel.isHidden()))
+
+        self.part = SlideTabs([label for _, label in self.PARTS], 0, "What to color", 34, 16)
+        self.part.picked.connect(lambda _: self.show_color())
+        self.wheel, self.bright, self.hex = Wheel(), ui.Seekbar(stops=[st.BLACK, st.WHITE]), QLineEdit()
+        self.bright.setAccessibleName("Brightness")
+        self.hex.setAccessibleName("Color code")
+        self.hex.setMaxLength(7)
+        self.hex.setFixedSize(round(ui.s(92)), round(ui.s(32)))
+        self.wheel.picked.connect(self.color)
+        self.bright.changed.connect(lambda v: self.color(QColor.fromHsvF(max(0, self.wheel.c.hsvHueF()), self.wheel.c.hsvSaturationF(), v)))
+        self.hex.editingFinished.connect(self.typed)
+        self.fonts = {k: Btn("") for k in st.FONTS}
+        for k, b in self.fonts.items():
+            b.clicked.connect(lambda k=k: self.choose_font(k))
+        self.back = Btn("Put this style back to how it was")
+        self.back.clicked.connect(self.reset)
+        self.note = Label("", 13, color="muted")
+        slide = box(QHBoxLayout, Label("Darker", 12, color="muted"), self.bright, Label("Brighter", 12, color="muted"), self.hex, gap=12)
+        letters = QGridLayout()
+        letters.setHorizontalSpacing(round(ui.s(12)))
+        letters.setVerticalSpacing(round(ui.s(8)))
+        letters.setColumnStretch(2, 1)
+        for row, (k, words) in enumerate((("titles", "Titles and times in"), ("body", "Everything else in"))):
+            letters.addWidget(Label(words), row, 0)
+            letters.addWidget(self.fonts[k], row, 1)
+        side = box(QVBoxLayout, self.part, slide, letters, self.note, gap=16)
+        side.setAlignment(self.part, Qt.AlignmentFlag.AlignLeft)
+        self.panel = QWidget()
+        self.panel.setLayout(box(QVBoxLayout, box(QHBoxLayout, self.wheel, side, gap=24), self.back, gap=16, margins=(0, 8, 0, 0)))
+        self.panel.layout().setAlignment(self.back, Qt.AlignmentFlag.AlignLeft)
+        self.panel.hide()
+        self.setLayout(box(QVBoxLayout, box(QHBoxLayout, *self.tiles.values(), None, gap=16), self.more, self.panel, gap=12))
+        self.layout().setAlignment(self.more, Qt.AlignmentFlag.AlignLeft)
+        self.refit()
+        self.tell()
+
+    def refit(self):
+        t = ui.PAPER
+        self.hex.setFont(ui.font(13, tabular=True))
+        self.hex.setStyleSheet(f"QLineEdit {{ color: {t.name()}; background: rgba({t.red()},{t.green()},{t.blue()},26); border: none; border-radius: {round(ui.s(10))}px; padding: 0 10px; }}"
+                               f"QLineEdit:focus {{ background: rgba({t.red()},{t.green()},{t.blue()},56); }}")
+
+    def unfold(self, on):
+        self.panel.setVisible(on)
+        self.more.setText("Done" if on else "Change its colors and fonts")
+
+    def mine(self):
+        return self.own.get(self.name, {})
+
+    def tell(self):
+        """Show what is in use, here and in the whole window."""
+        st.use(self.name, self.mine())
+        sign.cache_clear()
+        plain.cache_clear()
+        for n, tile in self.tiles.items():
+            tile.show_look(self.own.get(n), n == self.name)
+        for k, b in self.fonts.items():
+            b.setText(QFontInfo(sign(13) if k == "titles" else ui.font(13)).family())  # the one really on screen, if the look's own isn't installed
+        self.back.setVisible(bool(self.mine()))
+        self.show_color()
+        self.changed.emit()
+
+    def show_color(self):
+        key = self.PARTS[self.part.index][0]
+        c = QColor(self.mine().get(key) or st.STYLES[self.name][key])
+        self.wheel.set(c)
+        self.bright._stops = [st.BLACK, QColor.fromHsvF(self.wheel.c.hsvHueF(), self.wheel.c.hsvSaturationF(), 1)]
+        self.bright.setValue(c.valueF())
+        self.hex.setText(c.name().upper())
+        wanted = QColor(self.mine().get("text") or st.STYLES[self.name]["text"])
+        self.note.setText("That text got lost in the background, so Kiru moved it until you can read it." if st.now["text"].name() != wanted.name() else "")
+
+    # -- changes
+    def wear(self, name):
+        self.name = name
+        self.tell()
+        self.saver.start()
+
+    def set(self, key, value):
+        self.own.setdefault(self.name, {})[key] = value
+        self.tell()
+        self.saver.start()
+
+    def color(self, c):
+        self.set(self.PARTS[self.part.index][0], c.name())
+
+    def typed(self):
+        text = "#" + self.hex.text().strip().lstrip("#")
+        if re.fullmatch("#[0-9A-Fa-f]{6}", text):
+            if text.lower() != self.wheel.c.name():
+                self.color(QColor(text))
+        else:
+            self.show_color()
+
+    def choose_font(self, key):
+        b = self.fonts[key]
+        self.list = Fonts(self, b._text, lambda name: self.set(key, name))
+        size, at, screen = QSize(round(ui.s(300)), round(ui.s(340))), b.mapToGlobal(b.rect().bottomLeft()), b.screen().availableGeometry()
+        self.list.setGeometry(at.x(), min(at.y() + 6, screen.bottom() - size.height()), size.width(), size.height())
+        self.list.show()
+        self.list.setFocus()
+        if self.list.currentItem():
+            self.list.scrollToItem(self.list.currentItem(), QListWidget.ScrollHint.PositionAtCenter)
+
+    def reset(self):
+        self.own.pop(self.name, None)
+        self.tell()
+        self.saver.start()
+
+    def save(self):
+        self.saver.stop()
+        try:
+            st.save(self.name, self.own)
+        except OSError as e:
+            self.note.setText(f"Not saved: {e.strerror}")
+
+
 KEYS = (("clip", "clips", ""), ("record", "full recordings", "starts a full recording. Press it again to stop."),
-        ("bookmark", "bookmarks", "marks this moment in a full recording, so you can find it later."), ("screenshot", "screenshots", "takes a screenshot."))
+        ("bookmark", "bookmarks", "bookmarks this moment of a full recording."), ("screenshot", "screenshots", "takes a screenshot."))
 SIZES, RATES = ["native", "1440p", "1080p", "720p"], [30, 60, 120]
 
 
@@ -1119,7 +1596,7 @@ class SettingsPage(QWidget):
         self.disarm.timeout.connect(self.show_keys)
 
         # one line per key, read as a sentence: [F9] saves the last 30 seconds
-        keys, self.caps, self.says = QGridLayout(), {}, {}
+        keys, self.caps, self.says, self.adds = QGridLayout(), {}, {}, []
         keys.setHorizontalSpacing(round(ui.s(16)))
         keys.setVerticalSpacing(round(ui.s(12)))
         keys.setColumnStretch(1, 1)
@@ -1130,20 +1607,21 @@ class SettingsPage(QWidget):
             self.caps[action] = box(QHBoxLayout)
             self.says[action] = Label(what, 15, wrap=True)
             add = Btn("Add a key")
+            self.adds.append(add)
             add.clicked.connect(lambda a=action, c=add: self.add(a, c))
             keys.addLayout(box(QHBoxLayout, self.caps[action], None), 2 * i, 0)
             keys.addWidget(self.says[action], 2 * i, 1)
             keys.addWidget(add, 2 * i, 2)
-        keys.addLayout(box(QHBoxLayout, Label("5 s", font=sign(14), color=ui.MUTED), self.secs, Label("4 min", font=sign(14), color=ui.MUTED), gap=12, margins=(0, 0, 0, 16)), 1, 1)
+        keys.addLayout(box(QHBoxLayout, Title("5 s", 14, color="muted"), self.secs, Title("4 min", 14, color="muted"), gap=12, margins=(0, 0, 0, 16)), 1, 1)
 
         self.size_ = SlideTabs(["Screen size", "1440p", "1080p", "720p"], 0, "Resolution", 34, 16)
         self.rate = SlideTabs(["30", "60", "120"], 1, "Frames per second", 34, 16)
         self.size_.picked.connect(lambda i: self.change("resolution", SIZES[i]))
         self.rate.picked.connect(lambda i: self.change("fps", RATES[i]))
-        self.weigh = Label("", 13, color=ui.MUTED)
+        self.weigh = Label("", 13, color="muted")
         picture_ = box(QVBoxLayout, box(QHBoxLayout, self.size_, Label("at", 15), self.rate, Label("frames a second", 15), None, gap=12), self.weigh, gap=12)
 
-        self.mics = box(QVBoxLayout, gap=4)
+        self.mics, self.style_ = box(QVBoxLayout, gap=4), StylePicker()
         inner, page = QWidget(), QWidget()
         inner.setMaximumWidth(round(ui.s(940)))
         parts = QGridLayout()
@@ -1151,23 +1629,26 @@ class SettingsPage(QWidget):
         parts.setVerticalSpacing(round(ui.s(48)))
         parts.setColumnMinimumWidth(0, SIDE - round(ui.s(100)))
         parts.setColumnStretch(1, 1)
-        for i, (title, what) in enumerate((("Keys", keys), ("Picture", picture_), ("Microphone", self.mics))):
-            parts.addWidget(Label(title, font=sign(22)), i, 0, Qt.AlignmentFlag.AlignTop)
+        for i, (title, what) in enumerate((("Style", box(QVBoxLayout, self.style_)), ("Keys", keys), ("Picture", picture_), ("Microphone", self.mics))):
+            parts.addWidget(Title(title), i, 0, Qt.AlignmentFlag.AlignTop)
             parts.addLayout(what, i, 1)
         inner.setLayout(box(QVBoxLayout, parts, None, margins=(8, 24, 24, 24)))
         page.setLayout(box(QHBoxLayout, inner))
         page.layout().setAlignment(inner, Qt.AlignmentFlag.AlignLeft)
         page.layout().addStretch(0)
-        self.note = Label("", 13, color=ui.MUTED)
+        self.note = Label("", 13, color="muted")
         self.setLayout(box(QVBoxLayout, scroll(page), box(QHBoxLayout, self.note, margins=(8, 0, 0, 0))))
 
     def front(self, on):
         if on:
             self.note.setText("There's no Save button. Changes count right away.")
             self.load()
-        elif self.saver.isActive():
+            return
+        if self.saver.isActive():
             self.saver.stop()
             self.save()
+        if self.style_.saver.isActive():
+            self.style_.save()
 
     def load(self):
         run(self, ["settings"], self.loaded)
@@ -1225,7 +1706,7 @@ class SettingsPage(QWidget):
                 self.says[action].setText(what)
             else:
                 self.show_secs()
-        for b in self.findChildren(Btn):
+        for b in self.adds:
             b.setText("Add a key")
 
     # -- changes
@@ -1298,15 +1779,14 @@ class Window(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Kiru")
-        pal = self.palette()
-        pal.setColor(QPalette.ColorRole.Window, ui.INK)
-        self.setPalette(pal)
+        st.use(*(lambda name, own: (name, own.get(name)))(*st.load()))
+        self.wearing = None  # the fonts and shapes on screen now
         self.setAutoFillBackground(True)
         self.tabs = SlideTabs(["Clips", "Settings"], name="Page", height=38, pad=22)
-        self.dot, self.live = Label("\u25cf", 11, color=ui.ACCENT), Label("", 13, color=ui.MUTED)
-        self.title, self.when = Label(font=sign(22)), Label("", 13, color=ui.MUTED)
+        self.dot, self.live = Label("\u25cf", 11, color="accent"), Label("", 13, color="muted")
+        self.title, self.when = Title(), Label("", 13, color="muted")
         self.begin = Btn("Start recording")
-        self.begin.clicked.connect(lambda: subprocess.Popen([ct.VIEWER], cwd=HERE))
+        self.begin.clicked.connect(lambda: subprocess.Popen([ct.VIEWER, "tray"], cwd=HERE))
         self.begin.hide()
         left = QWidget()  # as wide as the list, so the clip's name starts where its picture does
         left.setFixedWidth(SIDE)
@@ -1320,13 +1800,44 @@ class Window(QWidget):
         self.setLayout(box(QVBoxLayout, box(QHBoxLayout, left, box(QHBoxLayout, self.title, self.when, gap=12), None, self.dot, self.live, self.begin, gap=16), self.pages, gap=16, margins=(20, 16, 20, 16)))
         room = self.screen().availableSize() - QSize(16, 48)  # the frame and title bar
         self.resize(QSize(1240, 820).boundedTo(room))
-        self.setMinimumSize(QSize(1060, 700).boundedTo(room))
+        self.room = room
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.status = QTimer(self, interval=5000)
         self.status.timeout.connect(self.ask)
         self.warned = 0.0
-        for attr, value in ((20, 1), (35, 0)):  # a dark title bar, and black like the rest of the window
+        self.settings.style_.changed.connect(self.restyle)
+        self.restyle()
+
+    def restyle(self):
+        """Put the look in use on everything. New colors only need new words and a repaint, new fonts new sizes too."""
+        wear = st.now["titles"], st.now["body"], st.now["deck"], st.now["stripes"]
+        for w in self.findChildren(QWidget):
+            if hasattr(w, "refit") and (wear != self.wearing or isinstance(w, (Label, Scroll, StylePicker))):
+                w.refit()
+        self.wearing = wear
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, ui.INK)
+        self.setPalette(pal)
+        flat = lambda c: c.blue() << 16 | c.green() << 8 | c.red()  # noqa: E731
+        for attr, value in ((20, int(st.light(ui.INK) < 0.4)), (35, flat(ui.INK)), (36, flat(ui.PAPER))):  # the title bar goes along
             ctypes.windll.dwmapi.DwmSetWindowAttribute(c_void_p(int(self.winId())), attr, byref(c_int(value)), 4)
+        self.update()
+        for w in self.findChildren(QWidget):
+            w.update()
+        QTimer.singleShot(0, self.fit)
+
+    def fit(self):
+        """Never narrower than what's in it, which depends on the fonts."""
+        self.layout().activate()
+        self.setMinimumSize(QSize(max(1060, self.minimumSizeHint().width()), 700).boundedTo(self.room))
+
+    def paintEvent(self, _):
+        if st.now["stripes"]:  # down through the top of the window, between the clip's name and the status
+            band, h = ui.s(11), self.pages.y() - ui.s(4)
+            right = min(w.x() for w in (self.dot, self.live, self.begin) if w.isVisible()) if self.isVisible() else self.width()
+            x = right - ui.s(40) - len(st.now["stripes"]) * band - h * LEAN
+            if x > self.when.geometry().right() + ui.s(12) or self.when.isHidden():  # not over a long name
+                stripes(ui._painter(self), x, -4, band, h)
 
     def go(self, i):
         self.tabs.set(i)
@@ -1343,6 +1854,12 @@ class Window(QWidget):
 
     def answer(self, a):
         on, keys = a.get("recording"), (a.get("keys") or {}).get("clip")
+        if not on and a.get("running"):  # it takes a few seconds before there is something to save
+            self.begin.hide()
+            self.live.setText("Starting to record")
+            self.clips.none.tell({**a, "recording": True})
+            return self.status.setInterval(1000)
+        self.status.setInterval(5000)
         self.dot.setVisible(bool(on))
         self.begin.setVisible(not on and bool(self.clips.rows))  # with no clips the page itself has this button
         self.live.setText("Making a full recording" if a.get("full_recording") else ("Kiru is off" if self.clips.rows else "") if not on else
@@ -1350,7 +1867,12 @@ class Window(QWidget):
         self.clips.none.tell(a)
 
     def open(self, page):
-        """Come to the front on `page`; "clips" also shows anything new."""
+        """Come to the front on `page`; "clips" also shows anything new. "quit" is Quit Kiru in the tray menu."""
+        if page == "quit":
+            self.close()
+            if not self.isVisible():
+                return
+            page = "clips"  # a cut is still running: show it, with the warning
         self.go(1 if page == "settings" else 0)
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.show()
@@ -1369,6 +1891,8 @@ class Window(QWidget):
         on_clips = self.pages.currentIndex() == 0
         if on_clips and e.key() == Qt.Key.Key_Space:
             self.clips.toggle()
+        elif on_clips and e.key() == Qt.Key.Key_B:
+            self.clips.mark()
         elif on_clips and self.clips.now and e.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             at = self.clips.order.index(self.clips.now["id"]) + (1 if e.key() == Qt.Key.Key_Down else -1)
             if 0 <= at < len(self.clips.order):
@@ -1415,6 +1939,8 @@ def main():
         other.write(page.encode())
         other.waitForBytesWritten(1000)
         return
+    if page == "quit":
+        return
     QLocalServer.removeServer(name)
     server, win = QLocalServer(), Window()
     server.listen(name)
@@ -1431,6 +1957,7 @@ def main():
 
 def selftest():
     import tempfile
+    st.selftest()
     for w, h, r in ((200, 100, 20), (200, 100, 60), (40, 40, 20)):
         path = smooth_rrect(QRectF(0, 0, w, h), r)
         b = path.boundingRect()

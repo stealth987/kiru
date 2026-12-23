@@ -15,7 +15,7 @@ pub fn open(cfg: Config) {
 pub fn clip_time(cfg: &Config) {
     // through `start`: spawned straight from this window-less app, the script would get our empty
     // input and output, so its window would show nothing and its closing `pause` would not wait
-    let run = Command::new("cmd").raw_arg(format!("/c start \"Clip Time\" \"{}\"", cfg.clip_time)).current_dir(home()).creation_flags(CREATE_NO_WINDOW).spawn();
+    let run = sys::spawn_free(Command::new("cmd").raw_arg(format!("/c start \"Clip Time\" \"{}\"", cfg.clip_time)).current_dir(home()), CREATE_NO_WINDOW);
     if let Err(e) = run {
         sys::alert(&format!("Clip Time can't start {}:\n{e}\nCheck clip_time in config.toml.", cfg.clip_time));
     }
@@ -64,6 +64,6 @@ fn build_and_open(cfg: &Config) -> Result<(), String> {
     if !out.status.success() || !project.exists() {
         return Err(format!("FilmCraft could not import the clips:\n{}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Command::new(&app).arg(&project).spawn().map_err(|e| e.to_string())?;
+    sys::spawn_free(Command::new(&app).arg(&project), 0).map_err(|e| e.to_string())?;
     Ok(())
 }

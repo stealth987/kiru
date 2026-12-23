@@ -171,10 +171,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     }
 }
 
-/// Open `page` ("clips" or "settings") in the program config.toml names as `app`. False if there is none or it
+/// Open `page` ("clips" or "settings", or "quit" to close its window) in the program config.toml names as `app`. False if there is none or it
 /// won't start; the caller then shows its built-in window.
 pub fn in_app(cfg: &Config, page: &str) -> bool {
-    cfg.app.split_first().is_some_and(|(exe, args)| Command::new(exe).args(args).arg(page).spawn().is_ok())
+    cfg.app.split_first().is_some_and(|(exe, args)| sys::spawn_free(Command::new(exe).args(args).arg(page), 0).is_ok())
 }
 
 /// Open the settings window from another thread (the tray app).
