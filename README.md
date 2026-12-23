@@ -23,12 +23,12 @@ There is no account and nothing is uploaded. Every clip is a normal MP4 in a fol
        git clone https://github.com/stealth987/kiru
 
    or press the green **Code** button on GitHub, choose **Download ZIP** and extract it. Put the folder somewhere it can stay.
-2. Double-click `setup.cmd` in that folder. It downloads `Kiru.exe` and [ffmpeg](https://ffmpeg.org), and installs two Python packages into the folder. If you don't have Python it offers to install it.
+2. Double-click `setup.cmd` in that folder. It downloads `Kiru.exe` and [ffmpeg](https://ffmpeg.org), and installs two Python packages into the folder. It also adds Kiru to the Start menu. If you don't have Python it offers to install it.
 3. Double-click `Kiru.exe`. A small icon appears near the clock, and it is recording.
 
 Windows may warn you about `setup.cmd` or `Kiru.exe`, because they aren't signed. Choose More info, then Run anyway. If you would rather not run a downloaded exe, install [Rust](https://rustup.rs) and run `setup.cmd -Build`, which builds it from the source here.
 
-To update, quit Kiru, run `git pull` (or download the ZIP again over the old files) and run `setup.cmd` again. To uninstall, quit Kiru and delete the folder. Your clips are in `C:\Users\<you>\Kiru`, so they stay until you delete that one too.
+To update, quit Kiru, run `git pull` (or download the ZIP again over the old files) and run `setup.cmd` again. To uninstall, quit Kiru, delete the folder and remove Kiru from the Start menu. Your clips are in `C:\Users\<you>\Kiru`, so they stay until you delete that one too.
 
 ## Use
 

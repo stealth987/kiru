@@ -102,7 +102,13 @@ if ($python) {
 }
 else { Write-Host "  Skipped. Kiru will use its simpler built-in windows, without Edit down, Clip and Montage." -ForegroundColor Yellow }
 
+# the Start menu entry is also where Windows gets the name for the window's taskbar button, which would say Python
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\Kiru.lnk")
+$shortcut.TargetPath = "$here\Kiru.exe"
+$shortcut.WorkingDirectory = $here
+$shortcut.Save()
+
 if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
     Write-Host "`nNo NVIDIA card was found. See 'AMD and Intel cards' in README.md before starting Kiru." -ForegroundColor Yellow
 }
-Write-Host "`nDone. Double-click Kiru.exe to start it." -ForegroundColor Green
+Write-Host "`nDone. Double-click Kiru.exe to start it, or find Kiru in the Start menu." -ForegroundColor Green
