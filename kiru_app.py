@@ -1,4 +1,4 @@
-"""Kiru, the app: your clips, three AI buttons (Edit down, Clip, Montage) and the settings, in the Island style.
+"""Kiru, the app: your clips, three ways to cut them (Edit down, Clip, Montage) and the settings, in the Island style.
 
 Kiru.exe opens it (the `app` line in config.toml). It owns no logic of its own: clip_time.py does the cutting,
 kiru-cli.exe reads and saves the settings, Windows' own player shows the video. Controls come from island_ui.py.
@@ -6,14 +6,14 @@ kiru-cli.exe reads and saves the settings, Windows' own player shows the video. 
     pythonw kiru_app.py [clips | settings]
     python  kiru_app.py --selftest
 """
-import ctypes, json, math, os, re, subprocess, sys, time
+import ctypes, json, math, os, re, subprocess, sys, time, unicodedata
 from ctypes import POINTER, byref, c_float, c_int, c_longlong, c_ubyte, c_ushort, c_void_p, c_wchar_p
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import QObject, QPointF, QProcess, QProcessEnvironment, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QIcon, QPainterPath, QPalette, QPen, QPixmap, QRegion
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QIcon, QPainterPath, QPalette, QPen, QPixmap, QRegion, QTransform
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QGridLayout, QHBoxLayout, QLabel, QLayout, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
 import clip_time as ct
 import island_ui as ui
@@ -24,14 +24,18 @@ ui.SCALE = 1.1
 RAW, THUMBS = os.path.join(ct.HOME, "raw"), os.path.join(ct.HOME, "thumbs")
 NO_WINDOW = 0x08000000
 W = QFont.Weight
-ui.ICONS.update({k: ui._SVG.format(v) for k, v in {
-    "cut": '<circle cx="6" cy="6.5" r="2.8"/><circle cx="6" cy="17.5" r="2.8"/><path d="M8.3 8.2L20 17.5M8.3 15.8L20 6.5"/>',
-    "clip": '<path d="M8 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-2"/><path d="M10 9v6l5-3z"/>',
-    "montage": '<rect x="3.5" y="8" width="13" height="12" rx="2.8"/><path d="M8 4.5h9.5a3 3 0 0 1 3 3V16"/><path d="M8.5 11.5v5l4-2.5z"/>',
-    "frame": '<path d="M6 6.5v11l8-5.5zM18 6.5v11"/>',
-    "folder": '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
-    "film": '<rect x="3.5" y="5" width="17" height="14" rx="2.8"/><path d="M8 5v14M16 5v14M3.5 12H8M16 12h4.5"/>',
-}.items()})
+ui.ICONS["frame"] = ui._SVG.format('<path d="M6 6.5v11l8-5.5zM18 6.5v11"/>')
+LEAN = math.tan(math.radians(18.4))  # how far the logo's cut leans, for every cut drawn in here
+FADED = QColor("#C4C4C4")  # on white: the part of a clip that gets thrown away
+
+
+def sign(px, weight=W.DemiBold):
+    """Titles, times and key names: Bahnschrift, the narrow road-sign letters that come with Windows."""
+    f = ui.font(px, weight)
+    f.setFamilies(["Bahnschrift", *ui.FAMILIES])
+    f.setStretch(87)
+    return f
+
 
 
 # ---- shape ----------------------------------------------------------------------------------------------
@@ -70,6 +74,37 @@ def smooth_rrect(rect, r, smoothing=0.6):
     return path
 
 
+def soft(points):
+    """A shape from (x, y, radius) corners. Each corner is one curve that leaves and meets its edges with no bend (G2)."""
+    path, n = QPainterPath(), len(points)
+    for i, (x, y, r) in enumerate(points):
+        ends = []
+        for x2, y2, _ in (points[i - 1], points[(i + 1) % n]):
+            side = math.hypot(x2 - x, y2 - y)
+            reach = min(2.34 * r, side / 2) / side  # 2.34: as round as a circle of radius r
+            ends.append(QPointF(x + (x2 - x) * reach, y + (y2 - y) * reach))
+        path.lineTo(ends[0]) if i else path.moveTo(ends[0])
+        path.cubicTo(QPointF(x, y), QPointF(x, y), ends[1])
+    path.closeSubpath()
+    return path
+
+
+def piece(x, y, w, h, r, left=False, right=False, tip=2):
+    """A bar whose left or right end may be a cut: it leans like the logo's, with nearly sharp tips."""
+    d = h * LEAN
+    a, b = (d if left else 0), (d if right else 0)
+    rl, rr = (tip if left else r), (tip if right else r)
+    return soft([(x + a, y, rl), (x + w, y, rr), (x + w - b, y + h, rr), (x, y + h, rl)])
+
+
+def picture(p, shape, rect, pix):
+    """Fill `shape` with a picture laid over `rect`. A brush, because a clip path would leave jagged edges."""
+    brush = QBrush(pix)
+    brush.setTransform(QTransform().translate(rect.x(), rect.y()).scale(rect.width() / pix.width(), rect.height() / pix.height()))
+    p.setRenderHint(p.RenderHint.SmoothPixmapTransform)
+    p.fillPath(shape, brush)
+
+
 def fill(p, rect, r, color):
     p.setPen(ui.NOPEN)
     p.setBrush(color)
@@ -90,9 +125,26 @@ def clock(sec):
 
 
 def when(iso, now=None):
+    """The day and the time of a clip, as people say them."""
     t, now = datetime.fromisoformat(iso).replace(tzinfo=None), now or datetime.now()
     day = {now.date(): "Today", (now - timedelta(days=1)).date(): "Yesterday"}.get(t.date()) or f"{t:%b} {t.day}"
-    return f"{day}, {t.hour % 12 or 12}:{t:%M %p}"
+    return day, f"{t.hour % 12 or 12}:{t:%M %p}"
+
+
+def game(m):
+    """The game a clip is from: its window title, without the invisible letters some games hide in theirs."""
+    name = "".join(c for c in unicodedata.normalize("NFKC", m.get("window") or "") if unicodedata.category(c) != "Cf")
+    return " ".join(name.split()) if name != name.lower() else ""  # all small letters is a program's file name
+
+
+def key_name(k):
+    return " + ".join(x[:1].upper() + x[1:] for x in k.split("+"))
+
+
+def megabytes(size, rate, secs, screen):
+    """About how big a clip gets, by the recorder's own rule: 24 Mbit/s at 1440p and 60 fps, less for less, plus the sound."""
+    tall = screen if size == "native" else int(size[:-1])
+    return (max(3, 24 * (tall / 1440) ** 2 * rate / 60) + 0.5) * secs / 8
 
 
 def kind(m):
@@ -338,16 +390,16 @@ class SlideTabs(QWidget):
 
 
 class Label(QLabel):
-    def __init__(self, text="", px=13, weight=W.Normal, color=ui.PAPER, wrap=False):
+    def __init__(self, text="", px=13, weight=W.Normal, color=ui.PAPER, wrap=False, font=None):
         super().__init__(text)
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setFont(ui.font(px, weight, tabular=True))
+        self.setFont(font or ui.font(px, weight, tabular=True))
         self.setStyleSheet(f"color: {color.name()}; background: transparent;")
         self.setWordWrap(wrap)
 
 
 class Tick(Keyed, ui._Ctl):
-    """The circle on a clip that picks it for the AI buttons."""
+    """The circle on a clip that picks it for the three cuts."""
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -377,56 +429,82 @@ class Tick(Keyed, ui._Ctl):
 
 
 class ClipRow(Keyed, ui._Ctl):
+    """One clip: its picture, the game or what it was made into, the time and the length. The first of a day carries the day."""
+
     def __init__(self, m):
         super().__init__()
-        self.m, self.current, self.pix = m, False, None
-        self.setFixedHeight(round(ui.s(68)))
-        self.title, self.sub = when(m["created"]), f"{clock(m.get('duration') or 0)}  \u00b7  {kind(m)}"
-        self.setAccessibleName(f"{self.title}, {self.sub}")
-        self.fonts = ui.font(13, W.Medium, True), ui.font(12, tabular=True)
+        self.m, self.current, self.pix, self.day, self.top = m, False, None, "", 0
+        self.title = kind(m) if kind(m) != "Clip" else game(m) or "Clip"
+        self.sub, self.long = when(m["created"])[1], clock(m.get("duration") or 0)
+        self.cut = m.get("reason") in ("combine", "trim")
+        self.setAccessibleName(f"{self.title}, {', '.join(when(m['created']))}, {self.long}")
+        self.fonts = ui.font(13, W.Medium), ui.font(12), sign(14)
         self.keyed()
         self.tick = Tick(self)
+        self.start_day("")
+
+    def start_day(self, day):
+        self.day, self.top = day, round(ui.s(36)) if day else 0
+        self.setFixedHeight(round(ui.s(64)) + self.top)
+        self.place()
+        self.update()
+
+    def place(self):
+        self.tick.move(self.width() - self.tick.width() - round(ui.s(4)), self.top + (self.height() - self.top - self.tick.height()) // 2)
 
     def resizeEvent(self, _):
-        self.tick.move(self.width() - self.tick.width() - round(ui.s(4)), (self.height() - self.tick.height()) // 2)
+        self.place()
 
     def keyPressEvent(self, e):
         e.ignore() if e.key() == Qt.Key.Key_Space else super().keyPressEvent(e)  # Space is play and pause
 
     def paintEvent(self, _):
         p = ui._painter(self)
-        r = QRectF(self.rect())
-        fill(p, r, ui.s(16), ui.SURFACE2 if self.current else ui._alpha(ui.SURFACE, ui.SURFACE.alpha() * self._hov.pos))
+        if self.day:
+            p.setFont(sign(16))
+            p.setPen(ui.PAPER)
+            p.drawText(QRectF(ui.s(8), 0, self.width(), self.top - ui.s(4)), ui.VCENTER_L, self.day)
+        r = QRectF(self.rect()).adjusted(0, self.top, 0, 0)
+        fill(p, r, ui.s(14), ui.SURFACE2 if self.current else ui._alpha(ui.SURFACE, ui.SURFACE.alpha() * self._hov.pos))
         pad = ui.s(8)
-        thumb = QRectF(pad, pad, (r.height() - 2 * pad) * 16 / 9, r.height() - 2 * pad)
-        shape = smooth_rrect(thumb, ui.s(8))
-        if self.pix:
-            p.save()
-            p.setClipPath(shape)
-            p.setRenderHint(p.RenderHint.SmoothPixmapTransform)
-            p.drawPixmap(thumb, self.pix, QRectF(self.pix.rect()))
-            p.restore()
+        x, y, h = pad, r.top() + pad, r.height() - 2 * pad
+        w = h * 16 / 9
+        if self.cut:  # sliced like the logo, one half slipped down
+            slip, at, gap = ui.s(1.5), w * 0.56, ui.s(3)
+            shapes = [piece(x, y - slip, at, h, ui.s(6), right=True), piece(x + at + gap - h * LEAN, y + slip, w - at - gap + h * LEAN, h, ui.s(6), left=True)]
         else:
-            p.fillPath(shape, ui.SURFACE)
-        x = thumb.right() + ui.s(12)
-        w = self.tick.x() - x
-        for text, f, color, y in ((self.title, self.fonts[0], ui.PAPER, 15), (self.sub, self.fonts[1], ui.MUTED, 34)):
+            shapes = [smooth_rrect(QRectF(x, y, w, h), ui.s(8))]
+        for shape in shapes:
+            if self.pix:
+                picture(p, shape, QRectF(x, y - 2, w, h + 4), self.pix)
+            else:
+                p.fillPath(shape, ui.SURFACE)
+        x += w + ui.s(12)
+        room = self.tick.x() - x
+        long = QFontMetricsF(self.fonts[2]).horizontalAdvance(self.long)
+        for text, f, color, dy, wide in ((self.title, self.fonts[0], ui.PAPER, 13, room), (self.sub, self.fonts[1], ui.MUTED, 32, room - long)):
             p.setFont(f)
             p.setPen(color)
-            p.drawText(QRectF(x, ui.s(y), w, ui.s(18)), ui.VCENTER_L, QFontMetricsF(f).elidedText(text, Qt.TextElideMode.ElideRight, w))
+            p.drawText(QRectF(x, r.top() + ui.s(dy), wide, ui.s(18)), ui.VCENTER_L, QFontMetricsF(f).elidedText(text, Qt.TextElideMode.ElideRight, wide))
+        p.setFont(self.fonts[2])
+        p.drawText(QRectF(x + room - long, r.top() + ui.s(32), long + 1, ui.s(18)), ui.VCENTER_L, self.long)
         if self.hasFocus():
-            ring(p, r, ui.s(16), inset=1)
+            ring(p, r, ui.s(14), inset=1)
 
 
-class AiButton(Keyed, ui._Ctl):
-    """A big white button: icon, name, and what it will do right now."""
+# What each cut does, drawn as clips above and the result below: (start, end, kept) in hundredths, and a new list for each video
+SKETCH = {"edit": ([[(0, 18, 0), (18, 38, 1), (38, 62, 0), (62, 88, 1), (88, 100, 0)]], [[(16, 38, 1), (38, 66, 1)]]),
+          "clip": ([[(0, 18, 0), (18, 38, 1), (38, 62, 0), (62, 88, 1), (88, 100, 0)]], [[(12, 34, 1)], [(58, 86, 1)]]),
+          "montage": ([[(0, 12, 0), (12, 30, 1)], [(37, 52, 1), (52, 63, 0)], [(70, 79, 0), (79, 100, 1)]], [[(12, 34, 1), (34, 53, 1), (53, 78, 1)]])}
 
-    def __init__(self, icon, name):
+
+class CutButton(Keyed, ui._Ctl):
+    """One piece of the white bar: its name, what it will do right now, and a sketch of that."""
+
+    def __init__(self, do, name, left, right):
         super().__init__()
-        self.icon, self.name, self.what = icon, name, ""
-        self.setFixedHeight(round(ui.s(76)))
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.fonts = ui.font(15, W.DemiBold), ui.font(12)
+        self.do, self.name, self.what, self.left, self.right = do, name, "", left, right
+        self.fonts = sign(19), ui.font(12)
         self.keyed()
 
     def say(self, what):
@@ -434,22 +512,90 @@ class AiButton(Keyed, ui._Ctl):
         self.setAccessibleName(f"{self.name}: {what}")
         self.update()
 
+    def resizeEvent(self, _):  # clicks belong to the leaning shape, up to the middle of the gap
+        g, w, h = ui.s(3), self.width(), self.height()
+        d = h * LEAN
+        self.setMask(QRegion(piece(-g if self.left else 0, 0, w + g * (self.left + self.right), h, 0.1, self.left, self.right, 0.1).toFillPolygon().toPolygon()) if d else QRegion())
+
     def paintEvent(self, _):
         p = ui._painter(self)
         p.setOpacity(1 if self.isEnabled() else 0.4)
         self._apply_press(p)
-        r = QRectF(self.rect())
-        fill(p, r, ui.s(22), ui._mix(ui.PAPER, ui.HOVER["paper"], self._hov.pos))
-        px, x = round(ui.s(24)), ui.s(18)
-        p.drawPixmap(QPointF(round(x), round((r.height() - px) / 2)), ui.icon_pixmap(self.icon, ui.INK, px, self.devicePixelRatioF()))
-        x += px + ui.s(14)
-        w = r.width() - x - ui.s(10)
-        for text, f, color, y in ((self.name, self.fonts[0], ui.INK, 17), (self.what, self.fonts[1], QColor("#555555"), 38)):
+        w, h = self.width(), self.height()
+        p.fillPath(piece(0, 0, w, h, ui.s(18), self.left, self.right, ui.s(4)), ui._mix(ui.PAPER, ui.HOVER["paper"], self._hov.pos))
+        x = ui.s(20) + (h * LEAN * 0.7 if self.left else 0)
+        end = w - ui.s(18) - (h * LEAN * 0.7 if self.right else 0)
+        for text, f, color, y in ((self.name, self.fonts[0], ui.INK, 10), (self.what, self.fonts[1], QColor("#4A4A4A"), 33)):
             p.setFont(f)
             p.setPen(color)
-            p.drawText(QRectF(x, ui.s(y), w, ui.s(20)), ui.VCENTER_L, QFontMetricsF(f).elidedText(text, Qt.TextElideMode.ElideRight, w))
+            p.drawText(QRectF(x, ui.s(y), end - x, ui.s(22)), ui.VCENTER_L, QFontMetricsF(f).elidedText(text, Qt.TextElideMode.ElideRight, end - x))
+        wide = ui.s(66)
+        if self.parent().width() > ui.s(740):  # a narrow window only has room for the words
+            for bars, y in zip(SKETCH[self.do], (19, 36)):
+                self.bars(p, bars, end - wide, ui.s(y), wide, ui.s(9))
         if self.hasFocus():
-            ring(p, r, ui.s(22), ui.INK)
+            p.setPen(QPen(ui.INK, 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(piece(4, 4, w - 8, h - 8, ui.s(15), self.left, self.right, ui.s(3)))
+
+    def bars(self, p, bars, x, y, wide, h):
+        for bar in bars:
+            for i, (a, b, kept) in enumerate(bar):
+                first, last = i == 0, i == len(bar) - 1
+                lap = 0 if last else h * LEAN - 1.5  # neighbours share the leaning edge, a hair apart
+                p.fillPath(piece(x + a * wide / 100, y, (b - a) * wide / 100 + lap, h, 2, not first, not last, 0.5), ui.INK if kept else FADED)
+
+
+class CutBar(QWidget):
+    """The three cuts as one bar, sliced twice at the logo's angle. Their widths follow what they have to say."""
+    SHARE = (0.32, 0.34, 0.34)
+
+    def __init__(self, buttons):
+        super().__init__()
+        self.buttons = buttons
+        for b in buttons:
+            b.setParent(self)
+
+    def resizeEvent(self, _):
+        w, h, gap = self.width(), self.height(), round(ui.s(6))
+        lean, x = round(h * LEAN), 0
+        room = w + 2 * lean - 2 * gap
+        for i, b in enumerate(self.buttons):
+            wide = round(room * self.SHARE[i]) if i < 2 else w - x
+            b.setGeometry(x, 0, wide, h)
+            x += wide - lean + gap
+
+
+class Cap(Keyed, ui._Ctl):
+    """A key, drawn as one."""
+
+    def __init__(self, text, px=15, tip=""):
+        super().__init__()
+        self.px, self.f = px, sign(px)
+        self.keyed()
+        self.setText(text)
+        if tip:
+            self.setToolTip(tip)
+
+    def setText(self, text):
+        self._text = text
+        self.setAccessibleName(text)
+        h = ui.s(self.px * 2.5)
+        self.setFixedSize(round(max(h * 1.08, QFontMetricsF(self.f).horizontalAdvance(text) + ui.s(self.px * 1.7))), round(h))
+        self.update()
+
+    def paintEvent(self, _):
+        p = ui._painter(self)
+        r, low = QRectF(self.rect()), self.height() * 0.1
+        down = low * (1 - max(0.0, self._press.pos)) * 8  # pressing it moves the key, like a real one
+        fill(p, r, self.height() * 0.24, QColor("#4A4A4A"))
+        face = r.adjusted(0, min(low, down), 0, -low + min(low, down))
+        fill(p, face, self.height() * 0.24, ui._mix(ui.PAPER, ui.HOVER["paper"], self._hov.pos))
+        p.setFont(self.f)
+        p.setPen(ui.INK)
+        p.drawText(face, ui.CENTER, self._text)
+        if self.hasFocus():
+            ring(p, face, self.height() * 0.24, ui.INK)
 
 
 class Card(QWidget):
@@ -462,14 +608,14 @@ class Card(QWidget):
 
 
 class Working(Card):
-    """Takes the AI buttons' place while one runs: what it is doing, a moving bar and Cancel."""
+    """Takes the bar's place while a cut runs: what it is doing, a moving bar and Cancel."""
 
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(round(ui.s(76)))
-        self.text, self.took, self.stop = Label("", 15, W.DemiBold), Label("", 12, color=ui.MUTED), Btn("Cancel")
+        self.setFixedHeight(round(ui.s(68)))
+        self.text, self.took, self.stop = Label(font=sign(19)), Label(font=sign(15), color=ui.MUTED), Btn("Stop")
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(*(round(ui.s(v)) for v in (22, 10, 18, 20)))
+        lay.setContentsMargins(*(round(ui.s(v)) for v in (22, 6, 18, 18)))
         lay.addWidget(self.text)
         lay.addSpacing(round(ui.s(12)))
         lay.addWidget(self.took)
@@ -495,16 +641,21 @@ class Working(Card):
         p.setClipPath(smooth_rrect(bar, h))
         seg = w * 0.3
         at = 0.35 * w if ui.REDUCED_MOTION else (time.monotonic() * 0.45 % 1) * (w + seg) - seg
-        fill(p, QRectF(x + at, bar.top(), seg, h), h, ui.ACCENT)
+        p.fillPath(piece(x + at, bar.top(), seg, h, 0, True, True, 0.5), ui.ACCENT)
 
 
-class SeekBar(ui.Seekbar):
-    """The Island's bar with a tick for each bookmark, and arrow keys to jump 5 seconds."""
+class Strip(ui.Seekbar):
+    """The clip as a strip of its own frames, to click or drag through. What hasn't played yet is darker, and a blue
+    slash marks each bookmark. The arrow keys jump 5 seconds."""
+    FRAMES = 10
 
     def __init__(self):
         super().__init__()
-        self.marks, self.length = [], 0.0
+        self.marks, self.length, self.pix = [], 0.0, None
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    def resizeEvent(self, _):
+        self.setFixedHeight(round(self.width() * 9 / 16 / self.FRAMES))
 
     def keyPressEvent(self, e):
         by = {Qt.Key.Key_Left: -5, Qt.Key.Key_Right: 5}.get(e.key())
@@ -514,32 +665,80 @@ class SeekBar(ui.Seekbar):
         else:
             e.ignore()
 
-    def paintEvent(self, e):
-        super().paintEvent(e)
+    def paintEvent(self, _):
         p = ui._painter(self)
+        r = QRectF(self.rect())
+        shape, at = smooth_rrect(r, ui.s(10)), 2 + self._v * (r.width() - 4)
+        p.fillPath(shape, QColor("#1C1C1C"))
+        if self.pix:
+            picture(p, shape, r, self.pix)
+        rest = QPainterPath()
+        rest.addRect(r.adjusted(at, 0, 0, 0))
+        p.fillPath(shape.intersected(rest), QColor(0, 0, 0, 150))
         for b in self.marks if self.length else ():
-            fill(p, QRectF(b / self.length * (self.width() - 4), 1, 4, self.height() - 2), 2, ui.ACCENT)
+            x = b / self.length * r.width()
+            p.fillPath(piece(x - r.height() * LEAN / 2, 0, r.height() * LEAN + ui.s(3), r.height(), 1, True, True, 1), ui.ACCENT)
+        p.fillRect(QRectF(at - 1.5, 0, 3, r.height()), ui.PAPER)
         if self.hasFocus():
-            ring(p, self.rect(), self.height() / 2, inset=1)
+            ring(p, r, ui.s(10), inset=1)
 
 
-class Thumb(QRunnable):
-    """Makes one clip's little picture (kept in thumbs\\) and says when it is there."""
+class Frames(QRunnable):
+    """Takes pictures out of a clip, side by side in one file kept in thumbs\\, and says when they are there."""
 
-    def __init__(self, m, done):
+    def __init__(self, m, count, done):
         super().__init__()
-        self.m, self.done = m, done
+        self.m, self.count, self.done = m, count, done
 
     def run(self):
-        out = os.path.join(THUMBS, self.m["id"] + ".png")
+        out = os.path.join(THUMBS, self.m["id"] + (".png" if self.count == 1 else "-strip.png"))
         if not os.path.exists(out):
             os.makedirs(THUMBS, exist_ok=True)
-            subprocess.run([ct.FFMPEG, "-v", "error", "-y", "-ss", str((self.m.get("duration") or 0) / 2), "-i", self.m["file"], "-frames:v", "1", "-vf",
-                            "scale=192:108", out], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL, capture_output=True)
+            long, look = self.m.get("duration") or 0, []
+            for i in range(self.count):  # one jump each, to a whole frame near it, so a half-hour recording is as quick as a clip
+                look += ["-threads", "1", "-an", "-skip_frame", "nokey", "-noaccurate_seek", "-ss", f"{(i + 0.5) / self.count * long:.2f}", "-i", self.m["file"]]
+            small = "".join(f"[{i}:v]scale=192:108[f{i}];" for i in range(self.count))
+            join = "".join(f"[f{i}]" for i in range(self.count)) + (f"hstack={self.count}" if self.count > 1 else "copy")
+            # montages from before Dec 2026 have no whole frames to jump to: those get read from start to end
+            through = ["-an", "-i", self.m["file"], "-vf", f"fps={self.count / max(long, 0.1):.5f},scale=192:108,tile={self.count}x1"]
+            for how in ([*look, "-filter_complex", small + join], through):
+                if not os.path.exists(out):
+                    subprocess.run([ct.FFMPEG, "-v", "error", "-y", *how, "-frames:v", "1", out], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL, capture_output=True)
         try:
             self.done.emit(self.m["id"], out)
-        except RuntimeError:
+        except (RuntimeError, TypeError):
             pass  # the window closed meanwhile
+
+
+class NoClips(QWidget):
+    """What the Clips page shows before there is a clip: the key to press, and a way to start if Kiru is off."""
+
+    def __init__(self):
+        super().__init__()
+        self.key, self.head, self.more = Cap("F9", 40), Label(font=sign(30)), Label("", 15, color=ui.MUTED, wrap=True)
+        self.key.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.key.setCursor(Qt.CursorShape.ArrowCursor)
+        self.more.setFixedWidth(round(ui.s(460)))
+        self.begin = Btn("Start recording", kind="primary")
+        self.begin.clicked.connect(lambda: subprocess.Popen([ct.VIEWER], cwd=HERE))
+        words = box(QVBoxLayout, self.head, self.more, self.begin, gap=12)
+        self.setLayout(box(QVBoxLayout, None, box(QHBoxLayout, self.key, words, None, gap=32), None, None, margins=(72, 0, 0, 0)))
+        words.setAlignment(self.begin, Qt.AlignmentFlag.AlignLeft)
+        self.layout().itemAt(1).layout().setAlignment(self.key, Qt.AlignmentFlag.AlignTop)
+
+    def tell(self, a):
+        keys, on = (a.get("keys") or {}).get("clip") or [], bool(a.get("recording"))
+        self.key.setText(key_name(keys[0]) if keys else "?")
+        self.begin.setVisible(not on)
+        if not keys:
+            self.head.setText("Choose a key for clips")
+            self.more.setText("Settings, under Keys. After that, press it in a game when something good happens.")
+        elif on:
+            self.head.setText(f"Press {key_name(keys[0])} in a game")
+            self.more.setText(f"It saves the {a.get('clip_seconds', 30)} seconds that just happened, and the clip shows up here.")
+        else:
+            self.head.setText("Kiru is off")
+            self.more.setText(f"Start it and leave it running while you play. Then {key_name(keys[0])} saves the {a.get('clip_seconds', 30)} seconds that just happened.")
 
 
 def scroll(inner):
@@ -560,7 +759,7 @@ def box(kind_, *items, gap=8, margins=(0, 0, 0, 0)):
     lay.setSpacing(round(ui.s(gap)))
     lay.setContentsMargins(*(round(ui.s(m)) for m in margins))
     for it in items:
-        lay.addStretch(1) if it is None else lay.addLayout(it) if isinstance(it, (QHBoxLayout, QVBoxLayout)) else lay.addWidget(it)
+        lay.addStretch(1) if it is None else lay.addLayout(it) if isinstance(it, QLayout) else lay.addWidget(it)
     return lay
 
 
@@ -581,8 +780,11 @@ def run(owner, args, done):
 
 
 # ---- clips page -----------------------------------------------------------------------------------------
+SIDE = round(ui.s(300))
+
+
 class ClipsPage(QWidget):
-    thumbed = Signal(str, str)
+    thumbed, stripped, opened = Signal(str, str), Signal(str, str), Signal(str, str)
 
     def __init__(self):
         super().__init__()
@@ -592,15 +794,16 @@ class ClipsPage(QWidget):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self.thumbed.connect(self.show_thumb)
+        self.stripped.connect(self.show_strip)
 
         self.list = QWidget()
         self.col = box(QVBoxLayout, gap=4, margins=(0, 0, 6, 0))
         self.col.addStretch(1)
         self.list.setLayout(self.col)
-        self.picked, self.clear = Label("", 12, color=ui.MUTED), Btn("Clear")
+        self.picked, self.clear = Label("", 12, color=ui.MUTED), Btn("Pick none")
         self.clear.clicked.connect(self.untick)
         side = QWidget()
-        side.setFixedWidth(round(ui.s(300)))
+        side.setFixedWidth(SIDE)
         self.area = scroll(self.list)
         head = box(QHBoxLayout, self.picked, None, self.clear, margins=(8, 0, 8, 0))
         side.setLayout(box(QVBoxLayout, head, self.area))
@@ -608,19 +811,15 @@ class ClipsPage(QWidget):
         hold.setRetainSizeWhenHidden(True)  # so the list doesn't jump when it appears
         self.clear.setSizePolicy(hold)
 
-        self.video, self.bar = Video(), SeekBar()
-        self.empty = Label("No clips yet. Press your clip key in a game.", 13, color=ui.MUTED)
-        self.empty.setAlignment(ui.CENTER)
-        self.stage = QStackedWidget()
-        self.stage.addWidget(Stage(self.video))
-        self.stage.addWidget(self.empty)
+        self.video, self.bar = Video(), Strip()
         self.play = Btn(icon="play", kind="round", tip="Play")
         step = Btn(icon="frame", kind="ghost", tip="One frame forward")
-        self.time = Label("0:00 / 0:00", 12, W.Medium)
+        self.time = Label("0:00 / 0:00", font=sign(18, W.Medium))
         self.speeds = [0.25, 0.5, 1.0, 2.0]
         speed = SlideTabs(["\u00bcx", "\u00bdx", "1x", "2x"], 2, "Speed", 30, 12)
-        film = Btn(icon="film", kind="ghost", tip="Edit in FilmCraft")
-        folder = Btn(icon="folder", kind="ghost", tip="Show in folder")
+        film, folder = Btn("Edit in FilmCraft"), Btn("Show file")
+        film.setToolTip("Makes a FilmCraft project with your newest clips")
+        film.setVisible(os.path.exists(os.path.join(ct.config().get("filmcraft_dir") or r"C:\Program Files\FilmCraft", "filmcraft.exe")))
         self.play.clicked.connect(self.toggle)
         step.clicked.connect(lambda: self.video.call(STEP))
         speed.picked.connect(lambda i: self.video.set_rate(self.speeds[i]))
@@ -628,25 +827,26 @@ class ClipsPage(QWidget):
         folder.clicked.connect(lambda: self.now and subprocess.Popen(f'explorer /select,"{self.now["file"]}"'))
         self.bar.changed.connect(self.drag)
 
-        self.ai = {"edit": AiButton("cut", "Edit down"), "clip": AiButton("clip", "Clip"), "montage": AiButton("montage", "Montage")}
-        for do, b in self.ai.items():
-            b.clicked.connect(lambda _=False, do=do: self.start(do))
-            b.setToolTip({"edit": "Cuts a clip down to its good parts, in order", "clip": "Saves each good moment as a short clip of its own",
-                          "montage": "Joins the best moments into one video"}[do])
-        buttons = QWidget()
-        buttons.setLayout(box(QHBoxLayout, *self.ai.values(), gap=12))
+        self.cuts = {"edit": CutButton("edit", "Edit down", False, True), "clip": CutButton("clip", "Clip", True, True),
+                     "montage": CutButton("montage", "Montage", True, False)}
+        for do, b in self.cuts.items():
+            b.clicked.connect(lambda do=do: self.start(do))
         self.working = Working()
         self.working.stop.clicked.connect(self.cancel)
         self.tray = QStackedWidget()
-        self.tray.addWidget(buttons)
+        self.tray.addWidget(CutBar(list(self.cuts.values())))
         self.tray.addWidget(self.working)
-        self.tray.setFixedHeight(round(ui.s(76)))
-        self.note = Label("The AI buttons work on the clip that's open, or on the ones you pick with the circles.", 13, color=ui.MUTED)
+        self.tray.setFixedHeight(round(ui.s(68)))
+        self.note = Label("", 13, color=ui.MUTED)
         controls = box(QHBoxLayout, self.play, step, self.time, None, speed, film, folder, gap=12)
         right = box(QVBoxLayout, self.bar, controls, self.tray, self.note, gap=12)
-        right.insertWidget(0, self.stage, 1)
-        self.setLayout(box(QHBoxLayout, side, gap=16))
-        self.layout().addLayout(right, 1)
+        right.insertWidget(0, Stage(self.video), 1)
+        full, self.none, self.stage = QWidget(), NoClips(), QStackedWidget()
+        full.setLayout(box(QHBoxLayout, side, gap=16))
+        full.layout().addLayout(right, 1)
+        self.stage.addWidget(full)
+        self.stage.addWidget(self.none)
+        self.setLayout(box(QVBoxLayout, self.stage))
 
         self.timer = QTimer(self, interval=50)
         self.timer.timeout.connect(self.tick)
@@ -670,15 +870,19 @@ class ClipsPage(QWidget):
                 row = self.rows[m["id"]] = ClipRow(m)
                 row.clicked.connect(lambda _=False, i=m["id"]: self.open(i))
                 row.tick.clicked.connect(lambda _=False, r=row: self.tick_row(r))
-                self.pool.start(Thumb(m, self.thumbed))
+                self.pool.start(Frames(m, 1, self.thumbed))
             if self.col.indexOf(row) != i:
                 self.col.insertWidget(i, row)
+            day = when(m["created"])[0]
+            row.start_day("" if i and when(found[i - 1]["created"])[0] == day else day)
         self.order = [m["id"] for m in found]
         self.stage.setCurrentIndex(0 if found else 1)
         if not self.now or self.now["id"] not in keep:
             self.now = None
             if found:
                 self.open(self.order[0], play=False)
+            else:
+                self.opened.emit("", "")
         self.words()
 
     def show_thumb(self, i, file):
@@ -686,6 +890,12 @@ class ClipsPage(QWidget):
             pix = QPixmap(file)
             self.rows[i].pix = None if pix.isNull() else pix
             self.rows[i].update()
+
+    def show_strip(self, i, file):
+        if self.now and self.now["id"] == i:
+            pix = QPixmap(file)
+            self.bar.pix = None if pix.isNull() else pix
+            self.bar.update()
 
     def ticked(self):
         return [i for i in reversed(self.order) if self.rows[i].tick.on] if self.rows else []
@@ -703,16 +913,14 @@ class ClipsPage(QWidget):
         self.words()
 
     def words(self):
-        """Say what each AI button will work on."""
+        """Say what each cut will work on."""
         n = len(self.ticked())
-        self.picked.setText(f"{n} picked" if n else f"{len(self.rows)} clips")
+        self.picked.setText(f"{n} picked" if n else "Tick clips to cut several at once")
         self.clear.setVisible(n > 0)
-        these = f"{n} picked clip" + "s" * (n > 1)
-        self.ai["edit"].say(f"Shorten {these}" if n else "Shorten this clip")
-        self.ai["clip"].say(f"Moments from {n} clip" + "s" * (n > 1) if n else "Save its best moments")
-        self.ai["montage"].say(f"Join {these}" if n else "Join your new clips")
-        for do, b in self.ai.items():
-            b.setEnabled(bool(self.rows))
+        them = f"{n} clip" + "s" * (n > 1)
+        self.cuts["edit"].say(f"Good parts of {them}" if n else "Keep the good parts")
+        self.cuts["clip"].say(f"Each part of {them}" if n else "Save each good part")
+        self.cuts["montage"].say(f"Best of {them}" if n else "Best of your new clips")
 
     # -- player
     def open(self, i, play=True):
@@ -723,8 +931,10 @@ class ClipsPage(QWidget):
                 r.current = r is self.rows[i]
                 r.update()
         self.length, self.want = 0.0, None
-        self.bar.marks, self.bar.length = [b for b in self.now.get("bookmarks") or []], 0.0
+        self.bar.marks, self.bar.length, self.bar.pix = [b for b in self.now.get("bookmarks") or []], 0.0, None
         self.bar.setValue(0)
+        self.pool.start(Frames(self.now, Strip.FRAMES, self.stripped), 1)  # before any thumbnails still waiting
+        self.opened.emit(self.rows[i].title, ", ".join(when(self.now["created"])))
         self.area.ensureWidgetVisible(self.rows[i], 0, 40)
         if not self.video.load(self.now["file"], play):
             self.say("Windows can't play this clip.")
@@ -774,7 +984,7 @@ class ClipsPage(QWidget):
         self.note.setText(text)
         self.note.setAccessibleName(text)
 
-    # -- AI
+    # -- cuts
     def start(self, do):
         ids = self.ticked() or ([] if do == "montage" else [self.now["id"]])
         args = ["-u", os.path.join(HERE, "clip_time.py"), "--do", do, "--quiet"] + (["--clips", ",".join(ids)] if ids else [])
@@ -858,12 +1068,12 @@ def result(do, code, n, length, lines):
         why = next((x for x in reversed(lines) if x), "")
         return "That didn't work: " + (re.sub(r"^\w*(Error|Exit): ", "", why)[:160] or "it never started.")
     if any(x.startswith("No new clips") for x in lines):
-        return "No new clips since the last montage. Pick some with the circles, then press Montage."
+        return "No new clips since the last montage. Tick a few and press Montage again."
     if not n:
         skipped = next((x for x in lines if "skipped, will try again" in x), None)
         if any(x.startswith("No local AI") for x in lines):
             return "Found no kills. Finding other good moments needs the local AI, which isn't set up."
-        return "Couldn't read that clip." if skipped else "Found no kills, and nothing else Val would keep."
+        return "Couldn't read that clip." if skipped else "Found no kills, and nothing else worth keeping."
     return {"edit": f"Edited down to {clock(length)}.", "montage": f"Your montage is ready, {clock(length)} long."}.get(
         do, "Saved 1 moment." if n == 1 else f"Saved {n} moments.") + " The original clips are unchanged."
 
@@ -894,8 +1104,8 @@ class Pick(Keyed, ui._Ctl):
             ring(p, r, ui.s(12), inset=1)
 
 
-KEYS = (("clip", "Clip", "Saves the last few seconds"), ("record", "Full recording", "Press to start, press again to stop"),
-        ("bookmark", "Bookmark", "Marks a moment in a full recording"), ("screenshot", "Screenshot", "Saves a picture of the screen"))
+KEYS = (("clip", "clips", ""), ("record", "full recordings", "starts a full recording. Press it again to stop."),
+        ("bookmark", "bookmarks", "marks this moment in a full recording, so you can find it later."), ("screenshot", "screenshots", "takes a screenshot."))
 SIZES, RATES = ["native", "1440p", "1080p", "720p"], [30, 60, 120]
 
 
@@ -908,46 +1118,52 @@ class SettingsPage(QWidget):
         self.disarm = QTimer(self, singleShot=True, interval=3000)
         self.disarm.timeout.connect(self.show_keys)
 
-        keys, self.chips = Card(), {}
-        col = box(QVBoxLayout, gap=12, margins=(20, 16, 16, 16))
-        for action, name, what in KEYS:
-            text = box(QVBoxLayout, Label(name, 13, W.Medium), Label(what, 12, color=ui.MUTED), gap=0)
-            self.chips[action] = box(QHBoxLayout)
-            col.addLayout(box(QHBoxLayout, text, None, self.chips[action]))
-        keys.setLayout(col)
-
-        length = Card()
-        self.secs, self.long = ui.Seekbar(), Label("", 13, W.Medium)
+        # one line per key, read as a sentence: [F9] saves the last 30 seconds
+        keys, self.caps, self.says = QGridLayout(), {}, {}
+        keys.setHorizontalSpacing(round(ui.s(16)))
+        keys.setVerticalSpacing(round(ui.s(12)))
+        keys.setColumnStretch(1, 1)
+        self.secs = ui.Seekbar()
         self.secs.setAccessibleName("Clip length")
         self.secs.changed.connect(self.set_secs)
-        length.setLayout(box(QVBoxLayout, box(QHBoxLayout, Label("How far back a clip goes", 13, W.Medium), None, self.long), self.secs, gap=8, margins=(20, 16, 20, 16)))
+        for i, (action, _, what) in enumerate(KEYS):
+            self.caps[action] = box(QHBoxLayout)
+            self.says[action] = Label(what, 15, wrap=True)
+            add = Btn("Add a key")
+            add.clicked.connect(lambda a=action, c=add: self.add(a, c))
+            keys.addLayout(box(QHBoxLayout, self.caps[action], None), 2 * i, 0)
+            keys.addWidget(self.says[action], 2 * i, 1)
+            keys.addWidget(add, 2 * i, 2)
+        keys.addLayout(box(QHBoxLayout, Label("5 s", font=sign(14), color=ui.MUTED), self.secs, Label("4 min", font=sign(14), color=ui.MUTED), gap=12, margins=(0, 0, 0, 16)), 1, 1)
 
-        picture = Card()
-        self.size_ = SlideTabs(["Screen size", "1440p", "1080p", "720p"], 0, "Resolution", 32, 14)
-        self.rate = SlideTabs(["30", "60", "120"], 1, "Frames per second", 32, 14)
+        self.size_ = SlideTabs(["Screen size", "1440p", "1080p", "720p"], 0, "Resolution", 34, 16)
+        self.rate = SlideTabs(["30", "60", "120"], 1, "Frames per second", 34, 16)
         self.size_.picked.connect(lambda i: self.change("resolution", SIZES[i]))
         self.rate.picked.connect(lambda i: self.change("fps", RATES[i]))
-        picture.setLayout(box(QVBoxLayout, box(QHBoxLayout, Label("Resolution", 13, W.Medium), None, self.size_),
-                              box(QHBoxLayout, Label("Frames per second", 13, W.Medium), None, self.rate), gap=12, margins=(20, 16, 16, 16)))
+        self.weigh = Label("", 13, color=ui.MUTED)
+        picture_ = box(QVBoxLayout, box(QHBoxLayout, self.size_, Label("at", 15), self.rate, Label("frames a second", 15), None, gap=12), self.weigh, gap=12)
 
-        mics = Card()
-        self.mics = box(QVBoxLayout, gap=4, margins=(8, 8, 8, 8))
-        mics.setLayout(self.mics)
-
+        self.mics = box(QVBoxLayout, gap=4)
         inner, page = QWidget(), QWidget()
-        inner.setFixedWidth(round(ui.s(640)))
-        parts = []
-        for title, card in (("Keys", keys), ("Clip length", length), ("Picture", picture), ("Microphone", mics)):
-            parts.append(box(QVBoxLayout, ui.Eyebrow(title), card))
-        inner.setLayout(box(QVBoxLayout, *parts, None, gap=24, margins=(0, 8, 0, 16)))
-        page.setLayout(box(QHBoxLayout, None, inner, None))
+        inner.setMaximumWidth(round(ui.s(940)))
+        parts = QGridLayout()
+        parts.setHorizontalSpacing(0)
+        parts.setVerticalSpacing(round(ui.s(48)))
+        parts.setColumnMinimumWidth(0, SIDE - round(ui.s(100)))
+        parts.setColumnStretch(1, 1)
+        for i, (title, what) in enumerate((("Keys", keys), ("Picture", picture_), ("Microphone", self.mics))):
+            parts.addWidget(Label(title, font=sign(22)), i, 0, Qt.AlignmentFlag.AlignTop)
+            parts.addLayout(what, i, 1)
+        inner.setLayout(box(QVBoxLayout, parts, None, margins=(8, 24, 24, 24)))
+        page.setLayout(box(QHBoxLayout, inner))
+        page.layout().setAlignment(inner, Qt.AlignmentFlag.AlignLeft)
+        page.layout().addStretch(0)
         self.note = Label("", 13, color=ui.MUTED)
-        self.note.setAlignment(ui.CENTER)
-        self.setLayout(box(QVBoxLayout, scroll(page), self.note))
+        self.setLayout(box(QVBoxLayout, scroll(page), box(QHBoxLayout, self.note, margins=(8, 0, 0, 0))))
 
     def front(self, on):
         if on:
-            self.note.setText("Changes save by themselves.")
+            self.note.setText("There's no Save button. Changes count right away.")
             self.load()
         elif self.saver.isActive():
             self.saver.stop()
@@ -968,9 +1184,9 @@ class SettingsPage(QWidget):
         self.show_keys()
         while self.mics.count():
             self.mics.takeAt(0).widget().deleteLater()
-        found = [("", "Windows default")] + [(m["id"], m["name"]) for m in a["mics"]]
+        found = [("", "Whatever Windows is using")] + [(m["id"], m["name"]) for m in a["mics"]]
         if self.s["mic_device"] not in [i for i, _ in found]:
-            found.append((self.s["mic_device"], "Saved microphone (not plugged in)"))
+            found.append((self.s["mic_device"], "The one you chose before (not plugged in)"))
         for i, name in found:
             row = Pick(name)
             row.on = i == self.s["mic_device"]
@@ -980,26 +1196,44 @@ class SettingsPage(QWidget):
     def show_secs(self):
         n = self.s["clip_seconds"]
         self.secs.setValue((n - 5) / 235)
-        self.long.setText(f"{n} seconds")
+        long = f"{n} seconds" if n < 60 or n % 60 else f"{n // 60} minute" + "s" * (n > 60)
+        self.says["clip"].setText(f"saves the last {long}.")
+        self.show_weight()
+
+    def show_weight(self):
+        screen = self.screen().size().height() * self.screen().devicePixelRatio()
+        n, mb = self.s["clip_seconds"], megabytes(self.s["resolution"], self.s["fps"], self.s["clip_seconds"], screen)
+        self.weigh.setText(f"A {n} second clip will be about {mb / 1000:.1f} GB." if mb >= 1000 else f"A {n} second clip will be about {mb:.0f} MB.")
 
     def show_keys(self):
         self.armed = None
-        for action, lay in self.chips.items():
+        for action, lay in self.caps.items():
             while lay.count():
                 lay.takeAt(0).widget().deleteLater()
-            for k in self.s["keys"].get(action, []):
-                chip = Btn(k + ("  (in use by another program)" if self.accepted.get(k) is False else ""), tip=f"Remove {k}")
-                chip.clicked.connect(lambda _=False, a=action, k=k, c=chip: self.remove(a, k, c))
-                lay.addWidget(chip)
-            add = Btn("Add key", "plus")
-            add.clicked.connect(lambda _=False, a=action, c=add: self.add(a, c))
-            lay.addWidget(add)
+            keys = self.s["keys"].get(action, [])
+            for k in keys:
+                cap = Cap(key_name(k), tip="Click to remove this key")
+                cap.clicked.connect(lambda a=action, k=k, c=cap: self.remove(a, k, c))
+                lay.addWidget(cap)
+            taken = [key_name(k) for k in keys if self.accepted.get(k) is False]
+            what = next(w for a, _, w in KEYS if a == action)
+            if taken:
+                self.says[action].setText(f"does nothing: another program is using {' and '.join(taken)}. Pick a different key.")
+            elif not keys:
+                self.says[action].setText(f"No key for {next(n for a, n, _ in KEYS if a == action)} yet.")
+            elif what:
+                self.says[action].setText(what)
+            else:
+                self.show_secs()
+        for b in self.findChildren(Btn):
+            b.setText("Add a key")
 
     # -- changes
     def change(self, key, value):
         if self.s and self.s[key] != value:
             self.s[key] = value
             self.saver.start()
+            self.show_weight()
 
     def set_secs(self, v):
         if self.s:
@@ -1016,7 +1250,7 @@ class SettingsPage(QWidget):
         if self.armed != (action, key):  # a second click removes it
             self.show_others(chip)
             self.armed = action, key
-            chip.setText("Click again to remove")
+            chip.setText("Remove?")
             return self.disarm.start()
         self.disarm.stop()
         self.s["keys"][action].remove(key)
@@ -1025,23 +1259,23 @@ class SettingsPage(QWidget):
 
     def show_others(self, chip):
         if self.armed:  # only one chip is armed at a time
-            for c in self.findChildren(Btn):
-                if c is not chip and c._text == "Click again to remove":
-                    c.setText(self.armed[1])
+            for c in self.findChildren(Cap):
+                if c is not chip and c._text == "Remove?":
+                    c.setText(key_name(self.armed[1]))
 
     def add(self, action, chip):
         if self.catching or not self.s:
             return
         self.disarm.stop()
         self.catching = True
-        chip.setText("Press a key, Esc to cancel")
+        chip.setText("Press a key now (Esc to stop)")
         run(self, ["key"], lambda a: self.caught(action, a.get("key")))
 
     def caught(self, action, key):
         self.catching = False
         taken = next((a for a, keys in self.s["keys"].items() if key in keys), None)
         if key and taken:
-            self.note.setText(f"{key} is already used for {next(n for a, n, _ in KEYS if a == taken).lower()}.")
+            self.note.setText(f"{key_name(key)} is already your key for {next(n for a, n, _ in KEYS if a == taken)}.")
         elif key:
             self.s["keys"].setdefault(action, []).append(key)
             self.saver.start()
@@ -1054,7 +1288,7 @@ class SettingsPage(QWidget):
         if "error" in a:
             self.note.setText(f"Not saved: {a['error']}")
             return self.load()
-        self.note.setText({"no": "Saved.", "now": "Saved. The recorder restarts for a few seconds.",
+        self.note.setText({"no": "Saved.", "now": "Saved. Recording restarts now, so give it a few seconds.",
                            "later": "Saved. The picture changes when the full recording stops."}[a["restarts"]])
         QTimer.singleShot(1500, self.load)  # by then the recorder has written down which keys Windows accepted
 
@@ -1069,13 +1303,21 @@ class Window(QWidget):
         self.setPalette(pal)
         self.setAutoFillBackground(True)
         self.tabs = SlideTabs(["Clips", "Settings"], name="Page", height=38, pad=22)
-        self.dot, self.live = Label("\u25cf", 11, color=ui.ACCENT), Label("", 12, color=ui.MUTED)
+        self.dot, self.live = Label("\u25cf", 11, color=ui.ACCENT), Label("", 13, color=ui.MUTED)
+        self.title, self.when = Label(font=sign(22)), Label("", 13, color=ui.MUTED)
+        self.begin = Btn("Start recording")
+        self.begin.clicked.connect(lambda: subprocess.Popen([ct.VIEWER], cwd=HERE))
+        self.begin.hide()
+        left = QWidget()  # as wide as the list, so the clip's name starts where its picture does
+        left.setFixedWidth(SIDE)
+        left.setLayout(box(QHBoxLayout, self.tabs, None))
         self.pages = QStackedWidget()
         self.clips, self.settings = ClipsPage(), SettingsPage()
         for p in (self.clips, self.settings):
             self.pages.addWidget(p)
         self.tabs.picked.connect(self.go)
-        self.setLayout(box(QVBoxLayout, box(QHBoxLayout, self.tabs, None, self.dot, self.live), self.pages, gap=16, margins=(20, 16, 20, 16)))
+        self.clips.opened.connect(lambda name, day: (self.title.setText(name), self.when.setText(day)))
+        self.setLayout(box(QVBoxLayout, box(QHBoxLayout, left, box(QHBoxLayout, self.title, self.when, gap=12), None, self.dot, self.live, self.begin, gap=16), self.pages, gap=16, margins=(20, 16, 20, 16)))
         room = self.screen().availableSize() - QSize(16, 48)  # the frame and title bar
         self.resize(QSize(1240, 820).boundedTo(room))
         self.setMinimumSize(QSize(1060, 700).boundedTo(room))
@@ -1092,15 +1334,20 @@ class Window(QWidget):
             if n != i:
                 p.front(False)
         self.pages.setCurrentIndex(i)
+        self.title.setVisible(i == 0)
+        self.when.setVisible(i == 0)
         (self.clips, self.settings)[i].front(True)
 
     def ask(self):
         run(self, ["status"], self.answer)
 
     def answer(self, a):
-        on = a.get("recording")
+        on, keys = a.get("recording"), (a.get("keys") or {}).get("clip")
         self.dot.setVisible(bool(on))
-        self.live.setText("Full recording running" if a.get("full_recording") else "Ready to clip" if on else "Kiru isn't recording")
+        self.begin.setVisible(not on and bool(self.clips.rows))  # with no clips the page itself has this button
+        self.live.setText("Making a full recording" if a.get("full_recording") else ("Kiru is off" if self.clips.rows else "") if not on else
+                          f"{key_name(keys[0])} saves the last {a.get('clip_seconds', 30)} seconds" if keys else "Recording, but no key is set for clips")
+        self.clips.none.tell(a)
 
     def open(self, page):
         """Come to the front on `page`; "clips" also shows anything new."""
@@ -1191,8 +1438,12 @@ def selftest():
         assert path.contains(QPointF(w / 2, h / 2)) and not path.contains(QPointF(0.5, 0.5))
         assert abs(path.toFillPolygon().boundingRect().width() - w) < 0.01
     now = datetime(2026, 12, 22, 21, 0)
-    assert when("2026-12-22T16:15:25", now) == "Today, 4:15 PM" and when("2026-12-21T00:05:00", now) == "Yesterday, 12:05 AM"
-    assert when("2026-12-20T20:41:16", now) == "Dec 20, 8:41 PM"
+    assert when("2026-12-22T16:15:25", now) == ("Today", "4:15 PM") and when("2026-12-21T00:05:00", now) == ("Yesterday", "12:05 AM")
+    assert when("2026-12-20T20:41:16", now) == ("Dec 20", "8:41 PM")
+    assert game({"window": "T\u200b\u200bHE\ufeff\u2005F\u200bINALS"}) == "THE FINALS" and game({"window": "pythonw"}) == game({"window": None}) == ""
+    assert key_name("ctrl+F9") == "Ctrl + F9" and round(megabytes("1080p", 60, 30, 1440)) == 52 and megabytes("720p", 30, 8, 1440) == 3.5
+    b = piece(10, 0, 100, 40, 12, True, True).boundingRect()
+    assert abs(b.left() - 10) < 2 and abs(b.right() - 110) < 2 and abs(b.height() - 40) < 0.5
     assert (clock(219.6), clock(2162.6), clock(3725)) == ("3:40", "36:03", "1:02:05")
     assert kind({"reason": "combine", "source": "a,b,a"}) == "Montage" and kind({"reason": "combine", "source": "a,a"}) == "Edited down"
     assert kind({"reason": "trim", "title": "8/10  double kill"}) == "Double kill" and kind({"reason": "trim", "title": "kill"}) == "1 kill" and kind({"reason": "hotkey"}) == "Clip"

@@ -499,6 +499,7 @@ def render(cut, files):
     r = subprocess.run([FFMPEG, "-v", "error", "-n", *inputs, "-filter_complex", ";".join(graph), *[x for o in outs for x in ("-map", o)], *titles,
                         "-c:v", cfg.get("encoder", "h264_nvenc"), *cfg.get("encoder_args", ["-preset", "p4"]),
                         "-b:v", str(int(os.path.getsize(first) * 8 / length)),  # as good as the clips themselves
+                        "-g", "120",  # a whole frame every 2 seconds, so players can jump around in it
                         "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         if os.path.exists(out):
