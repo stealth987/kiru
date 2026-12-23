@@ -13,11 +13,11 @@ jobs:
     permissions:
       contents: write # to make the release
     env:
-      CARGO_BUILD_TARGET: x86_64-pc-windows-gnu # needs no Visual C++ runtime on the PC that runs it
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu # needs no Visual C++ runtime on the PC that runs it
       QT_QPA_PLATFORM: offscreen
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup target add x86_64-pc-windows-gnu
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - run: pip install -r requirements.txt
@@ -28,7 +28,18 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" target/x86_64-pc-windows-gnu/release/{Kiru,kiru-cli}.exe --title "Kiru $GITHUB_REF_NAME" --notes "Download the source and run setup.cmd, which fetches these two files and ffmpeg. See the README."
+        run: gh release create "$GITHUB_REF_NAME" target/release/{Kiru,kiru-cli}.exe --title "Kiru $GITHUB_REF_NAME" --notes "Download the source and run setup.cmd, which fetches these two files and ffmpeg. See the README."
+
+  # the "build it from source" way in the README, with the Rust most people have
+  build-it-yourself:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v5
+      - run: .\setup.cmd -Build
+        shell: cmd
+      - run: python tests\fresh_install.py
 
   # what somebody new does: a fresh copy, setup.cmd, then use it (GitHub's machines have no graphics card, so no recording)
   fresh-install:
@@ -38,7 +49,7 @@ jobs:
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: .\setup.cmd
         shell: cmd
       - run: python tests\fresh_install.py
